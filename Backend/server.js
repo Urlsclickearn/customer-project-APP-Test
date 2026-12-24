@@ -2,7 +2,31 @@ import { createServer } from 'node:http'
 import { loadEnvFromFile } from './src/config/loadEnv.js'
 
 loadEnvFromFile()
-const { routeRequest } = await import('./src/routes/projectRoutes.js')
+const { routeRequest, responseMetrics } = await import('./src/routes/projectRoutes.js')
+const { recordRequest, reportMetrics } = await import('./src/services/projectService.js')
+const { queueMetrics } = await import('./src/integrations/sapProjectIntegration.js')
+let peakMemory
+let warned = false
+function sampleMemory() {
+	const { rss, heapUsed, external, arrayBuffers } = process.memoryUsage()
+	const mib = value => Math.round(value / 1048576)
+	if (!peakMemory || rss > peakMemory.rss) {
+		peakMemory = { rss, peakRssMiB: mib(rss), heapAtPeakMiB: mib(heapUsed),
+			externalAtPeakMiB: mib(external), buffersAtPeakMiB: mib(arrayBuffers),
+			atPeak: { ...queueMetrics(), ...responseMetrics() } }
+	}
+	if (!warned && rss >= 400 * 1048576) {
+		warned = true
+		console.warn(JSON.stringify({ event: 'memory_pressure', ...peakMemory }))
+	}
+}
+setInterval(sampleMemory, 1000).unref()
+setInterval(() => {
+	sampleMemory()
+	reportMetrics({ ...queueMetrics(), ...responseMetrics(), ...peakMemory })
+	peakMemory = undefined
+	warned = false
+}, 60000).unref()
 
 const basePort = Number(process.env.PORT || 5000)
 const autoPortFallback = process.env.AUTO_PORT_FALLBACK === 'true'
@@ -11,16 +35,26 @@ const maxPortSearch = Number(process.env.MAX_PORT_SEARCH || 20)
 const server = createServer((request, response) => {
 	const startedAt = Date.now()
 	const requestId = Math.random().toString(36).slice(2, 10)
+	const clientId = request.headers['x-request-id']
+	const testClient = /^(CREATE|BROWSE)-\d{3}$/.test(clientId || '') ? clientId : undefined
+	request.requestId = requestId
 	const { method, url } = request
 	response.setHeader('X-Request-Id', requestId)
-	console.log(JSON.stringify({ level: 'info', event: 'request_start', requestId, method, path: String(url || '').split('?')[0] }))
+	console.log(JSON.stringify({ level: 'info', event: 'request_start', requestId, testClient, method, path: String(url || '').split('?')[0] }))
 
 	response.on('finish', () => {
 		const elapsedMs = Date.now() - startedAt
+		if (url !== '/health') recordRequest(elapsedMs, response.statusCode)
 		console.log(JSON.stringify({ level: response.statusCode >= 500 ? 'error' : 'info', event: 'request_finish', requestId, method, path: String(url || '').split('?')[0], status: response.statusCode, durationMs: elapsedMs }))
 	})
 
-	routeRequest(request, response)
+	Promise.resolve(routeRequest(request, response)).catch(error => {
+		console.error(JSON.stringify({ level: 'error', event: 'request_error', requestId, method, path: String(url || '').split('?')[0], code: error?.code || error?.name || 'unknown' }))
+		if (response.destroyed) return
+		if (response.headersSent) return response.destroy()
+		response.writeHead(500, { 'Content-Type': 'application/json' })
+		response.end('{"message":"Internal server error."}')
+	})
 })
 
 function startServer(port, retriesLeft) {

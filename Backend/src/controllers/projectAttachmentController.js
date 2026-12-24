@@ -3,8 +3,10 @@ import { pipeline } from 'node:stream/promises'
 import { sapProjectIntegration } from '../integrations/sapProjectIntegration.js'
 
 const maxUploadBytes = 25 * 1024 * 1024
+let reservedBytes = 0
 
 export async function handleProjectAttachments(request, response, url, send) {
+	let reservation = 0
 	const workPackage = url.searchParams.has('workPackageId')
 	const objectKey = url.searchParams.get(workPackage ? 'workPackageId' : 'projectId')?.trim() || ''
 	const objectType = workPackage ? '/CPD/PFP' : undefined
@@ -30,21 +32,31 @@ export async function handleProjectAttachments(request, response, url, send) {
 				request.resume()
 				return send(response, 413, { message: 'The file exceeds the 25 MB upload limit.' })
 			}
-			const chunks = []
+			const declared = Number(request.headers['content-length'])
+			const required = Number.isSafeInteger(declared) && declared > 0 ? declared : maxUploadBytes
+			if (reservedBytes + required > 2 * maxUploadBytes) {
+				request.resume()
+				return send(response, 503, { message: 'Upload capacity is busy. Please try again shortly.' })
+			}
+			reservation = required
+			reservedBytes += reservation
+			// Allocate once for known sizes. Keep chunked uploads lazy until data arrives.
+			let content
 			let size = 0
 			for await (const chunk of request.iterator({ destroyOnReturn: false })) {
 				size += chunk.length
-				if (size > maxUploadBytes) {
+				if (size > reservation) {
 					request.resume()
 					return send(response, 413, { message: 'The file exceeds the 25 MB upload limit.' })
 				}
-				chunks.push(chunk)
+				content ??= Buffer.alloc(reservation)
+				chunk.copy(content, size - chunk.length)
 			}
 			if (!size) return send(response, 400, { message: 'Select a non-empty file.' })
 			const slug = fileName.replace(/[^\x20-\x7e]/gu, character => encodeURIComponent(character))
 			await sapProjectIntegration.uploadProjectAttachment(
 				objectKey, slug,
-				request.headers['content-type'] || 'application/octet-stream', Buffer.concat(chunks, size), objectType,
+				request.headers['content-type'] || 'application/octet-stream', content.subarray(0, size), objectType,
 			)
 			return send(response, 201, { ok: true })
 		}
@@ -82,7 +94,9 @@ export async function handleProjectAttachments(request, response, url, send) {
 		return send(response, 200, await sapProjectIntegration.getProjectAttachments(objectKey, objectType))
 	} catch (error) {
 		if (!response.headersSent && !response.destroyed) {
-			return send(response, error.code === 'invalid-attachment' ? 400 : 502, { message: error.message })
+			return send(response, error.code === 'invalid-attachment' ? 400 : error.status === 503 ? 503 : 502, { message: error.message })
 		}
+	} finally {
+		reservedBytes -= reservation
 	}
 }

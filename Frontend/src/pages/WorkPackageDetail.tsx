@@ -4,7 +4,7 @@ import type { DialogState } from '../components/dialogs/Dialog'
 import { ApiError } from '../config/api'
 import { DataTable } from '../components/tables/DataTable'
 import { SettingsIcon } from '../components/SettingsIcon'
-import { isInternalProject, projectService, type CreateDemandRequest as DemandRequest, type Option, type ProjectMasterData, type SapDemandDeleteKey, type WorkPackageDemandDetailsResponse } from '../services/projectService'
+import { isInternalProject, limitedMap, projectService, type CreateDemandRequest as DemandRequest, type Option, type ProjectMasterData, type SapDemandDeleteKey, type WorkPackageDemandDetailsResponse } from '../services/projectService'
 import type { SelectedWorkPackage } from './ProjectWorkspace'
 import { formatMargin } from '../utils/formatMargin'
 import { calculatedMargin, convertAmount as convertAmountWithRates, convertedMoneyWithRates, currencyCode, groupTeamRows, isBillable, plannedDemandCost, summarizeWorkPackageBudget, teamGroupKey, type ExchangeRateValue } from '../utils/workPackageBudget'
@@ -28,6 +28,7 @@ type DemandRateDraft = { amount: string; currency: string }
 type CreateDemandRequest = DemandRequest & { savedTeamRevenueRate?: DemandRateDraft; revenueRateDraft?: DemandRateDraft; costRateDraft?: DemandRateDraft; standardCost?: { costPerHour: number | string | null; currency: string } }
 
 type DemandType = CreateDemandRequest['type']
+type DemandOptionType = 'team' | 'additional' | 'expense' | 'service'
 const DemandExchangeRates = createContext<{ projectCurrency: string; rates: Record<string, ExchangeRateValue> }>({ projectCurrency: '', rates: {} })
 type WorkspaceSaveRequest = { register: (save: () => Promise<boolean | void>) => void }
 type WorkspaceDirtyRequest = { register: (check: () => boolean) => void }
@@ -473,16 +474,18 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
       onMessage({ type: 'error', title: 'Refresh failed', message: 'Unable to refresh master data from SAP.' })
     })
   }
-  const demandOptionsRequest = useRef({ team: 0, additional: 0 })
-  const refreshedDemandOptions = useRef({ team: false, additional: false })
-  const refreshDemandOptions = async (type: 'team' | 'additional') => {
+  const demandOptionsRequest = useRef<Record<DemandOptionType, number>>({ team: 0, additional: 0, expense: 0, service: 0 })
+  const refreshedDemandOptions = useRef<Record<DemandOptionType, boolean>>({ team: false, additional: false, expense: false, service: false })
+  const refreshDemandOptions = async (type: DemandOptionType) => {
     const requestId = ++demandOptionsRequest.current[type]
     try {
       const options = await projectService.getDemandOptions(type)
       if (requestId !== demandOptionsRequest.current[type]) return
       refreshedDemandOptions.current[type] = true
-      const setOptions = type === 'team' ? setTeamRoles : setAdditionalResourceTypes
-      setOptions(options)
+      if (type === 'team') setTeamRoles(options)
+      else if (type === 'additional') setAdditionalResourceTypes(options)
+      else if (type === 'expense') setExpenseTypes(options)
+      else setServiceUnits(options)
     } catch {
       if (requestId !== demandOptionsRequest.current[type]) return
       onMessage({ type: 'error', title: 'Demand options refresh failed', message: 'Unable to refresh demand options from SAP.' })
@@ -616,7 +619,7 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
 			? { ...item, standardCost: undefined, costRateDraft: undefined, costPerHour: '', costCurrency: '', expenseCost: '0' }
 			: item)
 		setItems(current => ({ ...current, [type]: refreshedItems }))
-		void Promise.all(changed.map(async ({ item, index }) => {
+		void limitedMap(changed, async ({ item, index }) => {
 			const activityType = String(item.resourceId || '').trim()
 			const deliveryServiceOrg = String(item.deliveryServiceOrg || '').trim()
 			const companyCode = String(selectedWorkPackage.companyCode || '').trim()
@@ -669,10 +672,10 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
 			} catch (error) {
 				console.warn('SAP demand cost-rate refresh failed', error)
 			}
-		}))
+		})
 	}
   useEffect(() => {
-    projectService.getMasterData().then(data => { setDeliveryOrganizationDivisions(data.deliveryOrganizationDivisions || []); setDeliveryOrganizations(data.orgIds || []); if (!refreshedDemandOptions.current.team) setTeamRoles(data.teamRoles || []); if (!refreshedDemandOptions.current.additional) setAdditionalResourceTypes(data.additionalResourceTypes || []); setExpenseTypes(data.expenseTypes || []); setServiceUnits(data.serviceUnits || []) }).catch(() => { setDeliveryOrganizationDivisions([]); setDeliveryOrganizations([]); setTeamRoles([]); setAdditionalResourceTypes([]); setExpenseTypes([]); setServiceUnits([]) })
+    projectService.getMasterData().then(data => { setDeliveryOrganizationDivisions(data.deliveryOrganizationDivisions || []); setDeliveryOrganizations(data.orgIds || []); if (!refreshedDemandOptions.current.team) setTeamRoles(data.teamRoles || []); if (!refreshedDemandOptions.current.additional) setAdditionalResourceTypes(data.additionalResourceTypes || []); if (!refreshedDemandOptions.current.expense) setExpenseTypes(data.expenseTypes || []); if (!refreshedDemandOptions.current.service) setServiceUnits(data.serviceUnits || []) }).catch(() => { setDeliveryOrganizationDivisions([]); setDeliveryOrganizations([]); setTeamRoles([]); setAdditionalResourceTypes([]); setExpenseTypes([]); setServiceUnits([]) })
   }, [])
   useEffect(() => {
     if (!selectedWorkPackage) return
@@ -1337,7 +1340,7 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
     selected={blockedFunctionIds} mode={functionsDialog} editable={editing && !saving}
     onEdit={() => setFunctionsDialog('edit')} onClose={() => setFunctionsDialog(null)}
     onSave={ids => { setBlockedFunctionsDraft(ids); setFunctionsDialog(null) }} />}
-</div><div className="work-package-bulk-action"><button className="secondary" type="button" onClick={() => window.dispatchEvent(new CustomEvent('open-demand-set-bulk-upload'))}>Bulk upload</button></div></div></section>{selectedWorkPackage.type === 'service' && <section className="card service-details-section"><div className="card-header"><h2>Service Details</h2></div><div className={`service-details-grid${hideRevenue ? ' internal-service-details-grid' : ''}`}><div><span>Service:</span>{editing && serviceAndQuantityEditable ? <select onFocus={refreshMasterOptions} onPointerDown={refreshMasterOptions} aria-label="Service" value={serviceUnitId} onChange={event => setServiceUnitId(event.target.value)} disabled={loading || saving}><option value="">Select service</option>{serviceUnitId && !serviceUnits.some(unit => unit.code === serviceUnitId) && <option value={serviceUnitId}>{serviceName}</option>}{serviceUnits.map(unit => <option key={unit.code} value={unit.code}>{unit.name}</option>)}</select> : <strong>{loading ? 'Loading...' : serviceName}</strong>}</div><div><span>Quantity:</span>{editing && quantityEditable ? <><input aria-label="Quantity" type="number" min="0" step="any" value={serviceQuantity} onChange={event => setServiceQuantity(event.target.value)} disabled={loading || saving} /><small>{serviceDetails?.unit || ''}</small></> : <strong>{loading ? 'Loading...' : (serviceQuantity || serviceDetails?.quantity || '-')} <small>{serviceDetails?.unit || ''}</small></strong>}</div>{!hideRevenue && <><div><label htmlFor="service-revenue-rate" title={serviceRateUnit === 'H' ? undefined : `Price per ${serviceRateUnit}`}>Revenue / {serviceRateUnit === 'H' ? 'Hr' : 'Unit'}:</label>{editing && quantityEditable
+</div><div className="work-package-bulk-action"><button className="secondary" type="button" onClick={() => window.dispatchEvent(new CustomEvent('open-demand-set-bulk-upload'))}>Bulk upload</button></div></div></section>{selectedWorkPackage.type === 'service' && <section className="card service-details-section"><div className="card-header"><h2>Service Details</h2></div><div className={`service-details-grid${hideRevenue ? ' internal-service-details-grid' : ''}`}><div><span>Service:</span>{editing && serviceAndQuantityEditable ? <select onFocus={() => refreshDemandOptions("service")} onPointerDown={() => refreshDemandOptions("service")} aria-label="Service" value={serviceUnitId} onChange={event => setServiceUnitId(event.target.value)} disabled={loading || saving}><option value="">Select service</option>{serviceUnitId && !serviceUnits.some(unit => unit.code === serviceUnitId) && <option value={serviceUnitId}>{serviceName}</option>}{serviceUnits.map(unit => <option key={unit.code} value={unit.code}>{unit.name}</option>)}</select> : <strong>{loading ? 'Loading...' : serviceName}</strong>}</div><div><span>Quantity:</span>{editing && quantityEditable ? <><input aria-label="Quantity" type="number" min="0" step="any" value={serviceQuantity} onChange={event => setServiceQuantity(event.target.value)} disabled={loading || saving} /><small>{serviceDetails?.unit || ''}</small></> : <strong>{loading ? 'Loading...' : (serviceQuantity || serviceDetails?.quantity || '-')} <small>{serviceDetails?.unit || ''}</small></strong>}</div>{!hideRevenue && <><div><label htmlFor="service-revenue-rate" title={serviceRateUnit === 'H' ? undefined : `Price per ${serviceRateUnit}`}>Revenue / {serviceRateUnit === 'H' ? 'Hr' : 'Unit'}:</label>{editing && quantityEditable
       ? <input id="service-revenue-rate" type="number" min="0" step="any" disabled={!serviceUnitId || saving || recalculating} value={editedServiceRate ?? activeServiceRate?.amount ?? ''} onChange={event => {
         const amount = event.target.value
         setServiceRateDraft(amount === '' && !activeServiceRate || amount !== '' && Number(amount) === activeServiceRate?.amount ? null : { key: serviceRateKey, amount })
@@ -1352,7 +1355,7 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
     {!editing ? <button className="primary" type="button" onClick={() => window.dispatchEvent(new Event('workspace-edit-click'))}>Edit</button> : <><button className="primary demand-recalculate-button" type="button" onClick={recalculate} disabled={saving || recalculating}>{recalculating ? 'Recalculating...' : 'Recalculate'}</button><button className="primary" type="button" onClick={() => window.dispatchEvent(new Event('workspace-save-click'))} disabled={saving || recalculating}>{saving ? 'Saving...' : 'Save'}</button><button className="secondary" type="button" onClick={cancelEditing} disabled={saving || recalculating}>Cancel</button></>}</div>{openType && <DemandModal hideRevenue={hideRevenue} deliveryOrganizationDivisions={deliveryOrganizationDivisions} type={openType} workPackage={selectedWorkPackage} workItems={workItems} teamRoles={teamRoles} refreshDemandOptions={refreshDemandOptions} refreshMasterOptions={refreshMasterOptions} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} onClose={() => setOpenType(null)} onCreated={created} onMessage={onMessage} />}</>
 }
 
-function DemandSection({ hideRevenue, type, items, loading, editing, executionMode, deliveryOrganizations, teamRoles, refreshDemandOptions, refreshMasterOptions, additionalResourceTypes, expenseTypes, workItems, unavailable = false, deleting, onItemsChange, onItemChange, onCreate, onDelete }: { refreshMasterOptions: () => void; hideRevenue: boolean; type: DemandType; items: CreateDemandRequest[]; loading: boolean; editing: boolean; executionMode: boolean; deliveryOrganizations: Array<{ code: string; name: string }>; teamRoles: Option[]; refreshDemandOptions: (type: 'team' | 'additional') => void; additionalResourceTypes: Option[]; expenseTypes: Option[]; workItems: WorkPackageDemandDetailsResponse['workItems']; unavailable?: boolean; deleting: boolean; onItemsChange: (items: CreateDemandRequest[]) => void; onItemChange: (index: number, item: CreateDemandRequest) => void; onCreate: () => void; onDelete: (type: DemandType, items: CreateDemandRequest[]) => void }) {
+function DemandSection({ hideRevenue, type, items, loading, editing, executionMode, deliveryOrganizations, teamRoles, refreshDemandOptions, refreshMasterOptions, additionalResourceTypes, expenseTypes, workItems, unavailable = false, deleting, onItemsChange, onItemChange, onCreate, onDelete }: { refreshMasterOptions: () => void; hideRevenue: boolean; type: DemandType; items: CreateDemandRequest[]; loading: boolean; editing: boolean; executionMode: boolean; deliveryOrganizations: Array<{ code: string; name: string }>; teamRoles: Option[]; refreshDemandOptions: (type: DemandOptionType) => void; additionalResourceTypes: Option[]; expenseTypes: Option[]; workItems: WorkPackageDemandDetailsResponse['workItems']; unavailable?: boolean; deleting: boolean; onItemsChange: (items: CreateDemandRequest[]) => void; onItemChange: (index: number, item: CreateDemandRequest) => void; onCreate: () => void; onDelete: (type: DemandType, items: CreateDemandRequest[]) => void }) {
   const exchangeRates = useContext(DemandExchangeRates)
   const columns: DetailColumn[] = type === 'additional' ? [{key:'type',label:'Type'},{key:'deliveryOrganization',label:'Delivery Organization'},{key:'workItem',label:'Work Item'},{key:'effort',label:'Quantity'},{key:'unit',label:'Unit of Measure'},{key:'standardCost',label:'Standard Cost'},{key:'costPerUnit',label:'Cost / Unit'},{key:'revenuePerUnit',label:'Revenue / Unit'},{key:'cost',label:'Cost (Planned)'},{key:'revenue',label:'Revenue (Planned)'},{key:'margin',label:'Margin'},{key:'billing',label:'Billing Control Category'},{key:'action',label:'',optionLabel:'Remove row'}] : [{key:'expenseType',label:'Expense Type'},{key:'cost',label:'Cost'},{key:'revenue',label:'Revenue'},{key:'margin',label:'Margin'},{key:'billing',label:'Billing Control Category'},{key:'action',label:'',optionLabel:'Remove row'}]
   const { shownColumns, settingsButton, settingsDialog } = useDetailColumns(hideRevenue ? columns.filter(column => !customerDemandColumnKeys.has(column.key)) : columns)
@@ -1459,7 +1462,7 @@ function DemandSection({ hideRevenue, type, items, loading, editing, executionMo
     const additionalTypeName = additionalResourceTypes.find(option => option.code === item.resourceId)?.name || item.roleName || item.resourceId || '-'
     const expenseTypeName = expenseTypes.find(option => option.code === item.resourceId)?.name || item.roleName || item.resourceId || '-'
     const additionalTypeCell = editing && !executionMode ? <SearchableTableDropdown value={item.resourceId || ''} onOpen={() => refreshDemandOptions('additional')} options={additionalResourceTypes.map(option => ({ value: option.code, label: `${option.code} - ${option.name}` }))} placeholder="Select type" searchPlaceholder="Search types..." emptyMessage="No resource types found" onChange={value => { const option = additionalResourceTypes.find(candidate => candidate.code === value); changeDisplayedItem(index, { ...item, resourceId: value, roleName: option?.name || value }) }} /> : additionalTypeName
-    const expenseTypeCell = editing ? <SearchableTableDropdown value={item.resourceId || ''} onOpen={refreshMasterOptions} options={expenseTypes.map(option => ({ value: option.code, label: `${option.code} - ${option.name}` }))} placeholder="Select expense type" searchPlaceholder="Search expense types..." emptyMessage="No expense types found" onChange={value => { const option = expenseTypes.find(candidate => candidate.code === value); changeDisplayedItem(index, { ...item, resourceId: value, roleName: option?.name || value }) }} /> : expenseTypeName
+    const expenseTypeCell = editing ? <SearchableTableDropdown value={item.resourceId || ''} onOpen={() => refreshDemandOptions("expense")} options={expenseTypes.map(option => ({ value: option.code, label: `${option.code} - ${option.name}` }))} placeholder="Select expense type" searchPlaceholder="Search expense types..." emptyMessage="No expense types found" onChange={value => { const option = expenseTypes.find(candidate => candidate.code === value); changeDisplayedItem(index, { ...item, resourceId: value, roleName: option?.name || value }) }} /> : expenseTypeName
     const convertedCost = convertedMoney(numeric(item.expenseCost), item.costCurrency || item.currency, item.currency)
     const convertedRevenue = convertedMoney(numeric(item.expenseRevenue), item.revenueCurrency || item.currency, item.currency)
     const convertedMargin = formatRowMargin(String(convertedCost.amount), String(convertedRevenue.amount), convertedCost.currency, convertedRevenue.currency)
@@ -1468,7 +1471,7 @@ function DemandSection({ hideRevenue, type, items, loading, editing, executionMo
   }) : <tr><td className="sap-empty-row-cell" colSpan={Math.max(headers.length,1)}>{loading ? <span className="sap-detail-loading" role="status" aria-live="polite"><span className="sap-loading-dots" aria-hidden="true"><i /><i /><i /></span><span>Loading data from SAP...</span></span> : emptyMessage}</td></tr>}</DataTable></div>{settingsDialog}</section>
 }
 
-function GroupedTeamSection({ hideRevenue, items, loading, editing, deleting, executionMode, deliveryOrganizations, teamRoles, refreshDemandOptions, refreshMasterOptions, workItems, emptyMessage, onItemsChange, onCreate, onDelete }: { refreshMasterOptions: () => void; hideRevenue: boolean; items: CreateDemandRequest[]; loading: boolean; editing: boolean; deleting: boolean; executionMode: boolean; deliveryOrganizations: Array<{ code: string; name: string }>; teamRoles: Option[]; refreshDemandOptions: (type: 'team' | 'additional') => void; workItems: WorkPackageDemandDetailsResponse['workItems']; emptyMessage: string; onItemsChange: (items: CreateDemandRequest[]) => void; onCreate: () => void; onDelete: (items: CreateDemandRequest[]) => void }) {
+function GroupedTeamSection({ hideRevenue, items, loading, editing, deleting, executionMode, deliveryOrganizations, teamRoles, refreshDemandOptions, refreshMasterOptions, workItems, emptyMessage, onItemsChange, onCreate, onDelete }: { refreshMasterOptions: () => void; hideRevenue: boolean; items: CreateDemandRequest[]; loading: boolean; editing: boolean; deleting: boolean; executionMode: boolean; deliveryOrganizations: Array<{ code: string; name: string }>; teamRoles: Option[]; refreshDemandOptions: (type: DemandOptionType) => void; workItems: WorkPackageDemandDetailsResponse['workItems']; emptyMessage: string; onItemsChange: (items: CreateDemandRequest[]) => void; onCreate: () => void; onDelete: (items: CreateDemandRequest[]) => void }) {
   const exchangeRates = useContext(DemandExchangeRates)
   const [selectedResources, setSelectedResources] = useState<{ resources: StaffedResource[]; plannedEffort: number } | null>(null)
   const groups = groupTeamRows(items).map(item => {
@@ -1662,7 +1665,7 @@ async function loadSavedTeamRevenueRates(demands: CreateDemandRequest[], workPac
 
 async function loadStandardCosts(demands: CreateDemandRequest[], workPackage: SelectedWorkPackage) {
   const standardCosts = new Map<string, ReturnType<typeof projectService.getDemandCostRate>>()
-  return Promise.all(demands.map(async demand => {
+  return limitedMap(demands, async demand => {
     const item = restoreAdditionalResourceRates(demand)
     const activityType = item.resourceId
     const deliveryServiceOrg = item.deliveryServiceOrg
@@ -1686,7 +1689,7 @@ async function loadStandardCosts(demands: CreateDemandRequest[], workPackage: Se
     }
     const rate = await lookup.catch(() => null)
     return { ...item, standardCost: rate?.standardCost }
-  }))
+  })
 }
 
 function retainRateCurrencies(refreshed: CreateDemandRequest[], current: CreateDemandRequest[]) {
@@ -1744,7 +1747,7 @@ const businessUnitOptions = [
   { value: '13', label: 'Zyter' },
 ]
 
-function DemandModal({ hideRevenue, deliveryOrganizationDivisions, type, workPackage, workItems, teamRoles, refreshDemandOptions, refreshMasterOptions, additionalResourceTypes, expenseTypes, onClose, onCreated, onMessage }: { refreshMasterOptions: () => void; hideRevenue: boolean; deliveryOrganizationDivisions: NonNullable<ProjectMasterData['deliveryOrganizationDivisions']>; type: DemandType; workPackage: SelectedWorkPackage | null; workItems: WorkPackageDemandDetailsResponse['workItems']; teamRoles: Option[]; refreshDemandOptions: (type: 'team' | 'additional') => void; additionalResourceTypes: Option[]; expenseTypes: Option[]; onClose: () => void; onCreated: (item: CreateDemandRequest) => Promise<void>; onMessage: (state: DialogState) => void }) {
+function DemandModal({ hideRevenue, deliveryOrganizationDivisions, type, workPackage, workItems, teamRoles, refreshDemandOptions, refreshMasterOptions, additionalResourceTypes, expenseTypes, onClose, onCreated, onMessage }: { refreshMasterOptions: () => void; hideRevenue: boolean; deliveryOrganizationDivisions: NonNullable<ProjectMasterData['deliveryOrganizationDivisions']>; type: DemandType; workPackage: SelectedWorkPackage | null; workItems: WorkPackageDemandDetailsResponse['workItems']; teamRoles: Option[]; refreshDemandOptions: (type: DemandOptionType) => void; additionalResourceTypes: Option[]; expenseTypes: Option[]; onClose: () => void; onCreated: (item: CreateDemandRequest) => Promise<void>; onMessage: (state: DialogState) => void }) {
   const [form, setForm] = useState(blank(type, workPackage)); const set = <K extends keyof CreateDemandRequest>(key: K, value: CreateDemandRequest[K]) => setForm(current => ({ ...current, [key]: value }))
   const [working, setWorking] = useState(false)
   const [division, setDivision] = useState('')
@@ -1790,7 +1793,7 @@ function DemandModal({ hideRevenue, deliveryOrganizationDivisions, type, workPac
     {type === 'team' && <>{businessUnitPicker}<div className="field"><label>Role <span className="required">*</span></label><SearchableTableDropdown value={form.resourceId} onOpen={() => refreshDemandOptions('team')} options={availableTeamRoles.map(role => ({ value: role.code, label: `${role.code} - ${role.name}` }))} placeholder="Select role" searchPlaceholder="Search roles..." emptyMessage="No roles found" onChange={setRole} /></div>{organizationPicker}{workItemPicker}<Input label="Effort" type="number" value={form.effort || ''} onChange={v => set('effort', v)} />
     </>}
     {type === 'additional' && <>{businessUnitPicker}<div className="field"><label>Type <span className="required">*</span></label><SearchableTableDropdown value={form.resourceId} onOpen={() => refreshDemandOptions('additional')} options={additionalResourceTypes.map(resourceType => ({ value: resourceType.code, label: `${resourceType.code} - ${resourceType.name}` }))} placeholder="Select type" searchPlaceholder="Search types..." emptyMessage="No resource types found" onChange={setAdditionalResourceType} /></div>{organizationPicker}{workItemPicker}<Input label="Quantity" type="number" value={form.effort || ''} onChange={v => set('effort', v)} /></>}
-    {type === 'expense' && <><div className="field"><label>Expense Type <span className="required">*</span></label><SearchableTableDropdown value={form.resourceId} onOpen={refreshMasterOptions} options={expenseTypes.map(expenseType => ({ value: expenseType.code, label: `${expenseType.code} - ${expenseType.name}` }))} placeholder="Select expense type" searchPlaceholder="Search expense types..." emptyMessage="No expense types found" onChange={setExpenseType} /></div><Input label="Cost" type="number" value={form.expenseCost || ''} onChange={v => set('expenseCost', v)} />{!hideRevenue && <Input label="Revenue" type="number" value={form.expenseRevenue || ''} onChange={v => set('expenseRevenue', v)} />}{!hideRevenue && <div className="field"><label>Billing Control Category <span className="required">*</span></label><select value={form.billingControlCategory || 'Billable'} onChange={event => set('billingControlCategory', event.target.value)}><option value="Billable">Billable</option><option value="Non-Billable">Non-Billable</option></select></div>}</>}
+    {type === 'expense' && <><div className="field"><label>Expense Type <span className="required">*</span></label><SearchableTableDropdown value={form.resourceId} onOpen={() => refreshDemandOptions("expense")} options={expenseTypes.map(expenseType => ({ value: expenseType.code, label: `${expenseType.code} - ${expenseType.name}` }))} placeholder="Select expense type" searchPlaceholder="Search expense types..." emptyMessage="No expense types found" onChange={setExpenseType} /></div><Input label="Cost" type="number" value={form.expenseCost || ''} onChange={v => set('expenseCost', v)} />{!hideRevenue && <Input label="Revenue" type="number" value={form.expenseRevenue || ''} onChange={v => set('expenseRevenue', v)} />}{!hideRevenue && <div className="field"><label>Billing Control Category <span className="required">*</span></label><select value={form.billingControlCategory || 'Billable'} onChange={event => set('billingControlCategory', event.target.value)}><option value="Billable">Billable</option><option value="Non-Billable">Non-Billable</option></select></div>}</>}
     </div><div className="form-actions">{working && <div className="sap-detail-loading" role="status" aria-live="polite"><span className="sap-loading-dots" aria-hidden="true"><i /><i /><i /></span><span>Fetching demand rates from SAP...</span></div>}<button className="secondary" type="button" onClick={onClose} disabled={working}>Cancel</button><button className="primary" type="button" onClick={save} disabled={working}>{working ? 'Adding...' : 'Add'}</button></div></div></div>
 }
 

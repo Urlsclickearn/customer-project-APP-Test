@@ -138,28 +138,38 @@ export function ProjectOverview({ onOpenWorkspace }: {
   });
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     setProjectsLoading(true);
     setProjectsError(false);
     let summaryFailed = false;
-    const summaryRequest = projectService.getRecentProjects(true).then(({ projects }) => {
-      if (cancelled) return;
-      setProjects(projects);
-      setProjectsLoading(false);
-    }).catch(() => { summaryFailed = true });
-    void projectService.getRecentProjects().then(({ projects }) => {
-      if (cancelled) return;
-      setProjects(projects);
-      setProjectsLoading(false);
-    }).catch(async () => {
-      await summaryRequest;
-      if (cancelled) return;
-      setProjectsError(summaryFailed);
-      setProjectsLoading(false);
-    }).finally(() => {
-      if (!cancelled) setProjectDetailsLoading(false);
-    });
+    const loadProjects = async () => {
+      try {
+        const { projects } = await projectService.getRecentProjects(true, controller.signal);
+        if (!cancelled) {
+          setProjects(projects);
+          setProjectsLoading(false);
+        }
+      } catch {
+        summaryFailed = true;
+      }
+      try {
+        const { projects } = await projectService.getRecentProjects(false, controller.signal);
+        if (!cancelled) {
+          setProjects(projects);
+          setProjectsLoading(false);
+        }
+      } catch {
+        if (!cancelled) {
+          setProjectsError(summaryFailed);
+          setProjectsLoading(false);
+        }
+      } finally {
+        if (!cancelled) setProjectDetailsLoading(false);
+      }
+    };
+    void loadProjects();
 
-    return () => { cancelled = true; };
+    return () => { cancelled = true; controller.abort(); };
   }, [reloadProjects]);
   const loadProject = (id: string) => {
     if (id.trim()) onOpenWorkspace(id.trim());

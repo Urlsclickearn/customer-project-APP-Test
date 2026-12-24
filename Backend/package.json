@@ -1,1 +1,1 @@
-{"name":"customer-project-backend","private":true,"version":"1.0.0","type":"module","scripts":{"start":"node server.js","dev":"node --watch server.js"},"main":"server.js","keywords":[],"author":"","license":"ISC","description":""}
+{"name":"customer-project-backend","private":true,"version":"1.0.0","type":"module","scripts":{"start":"node server.js","dev":"node --watch server.js"},"main":"server.js","keywords":[],"author":"","license":"ISC","description":"","engines":{"node":"22.x"}}

@@ -1,18 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { AppLayout, type PageKey } from './components/layout/AppLayout'
 import { Dialog, type DialogState } from './components/dialogs/Dialog'
-import { CustomerProjectCreation } from './pages/CustomerProjectCreation'
 import { ProjectOverview } from './pages/ProjectOverview'
-import { ProjectWorkspace, type SelectedWorkPackage } from './pages/ProjectWorkspace'
+import type { SelectedWorkPackage } from './pages/ProjectWorkspace'
 import type { ProjectWorkspaceResponse, WorkPackageDemandDetailsResponse } from './services/projectService'
-import { WorkPackageDetail } from './pages/WorkPackageDetail'
-import { ApprovalInbox } from './pages/ApprovalInbox'
 import './App.css'
 import './glass-theme.css'
 import './ui5-theme.css'
 import './ui5-overrides.css'
 import './ProjectTypeModal.css'
+
+const CustomerProjectCreation = lazy(() => import('./pages/CustomerProjectCreation').then(module => ({ default: module.CustomerProjectCreation })))
+const ProjectWorkspace = lazy(() => import('./pages/ProjectWorkspace').then(module => ({ default: module.ProjectWorkspace })))
+const WorkPackageDetail = lazy(() => import('./pages/WorkPackageDetail').then(module => ({ default: module.WorkPackageDetail })))
+const ApprovalInbox = lazy(() => import('./pages/ApprovalInbox').then(module => ({ default: module.ApprovalInbox })))
 
 const APP_TABS: { key: 'project-information' | 'create-project'; label: string }[] = [
   { key: 'project-information', label: 'Project Information' },
@@ -244,7 +246,9 @@ export default function App() {
           ))}
         </div>
       </section>
-      {content}
+      <Suspense fallback={<div className="app-route-loading" role="status" aria-live="polite">Loading project tools...</div>}>
+        {content}
+      </Suspense>
       {projectTypeOpen && createPortal(
         <div className="project-type-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) { projectTypeLeaveApproved.current = false; setProjectTypeOpen(false) } }}>
           <div className="project-type-modal" role="dialog" aria-modal="true" aria-labelledby="project-type-title" aria-describedby="project-type-description">

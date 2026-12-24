@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { createPortal } from 'react-dom'
-import * as XLSX from 'xlsx-js-style'
+import type { CellObject } from 'xlsx-js-style'
 import type { DialogState } from '../components/dialogs/Dialog'
 import { ApiError } from '../config/api'
 import { PROJECT_BILLABLE_HOURS_OPTIONS } from '../config/projectBillableHours'
@@ -8,7 +8,7 @@ import { DataTable } from '../components/tables/DataTable'
 import { SettingsIcon } from '../components/SettingsIcon'
 import { GlassDropdown } from '../components/forms/GlassDropdown'
 import { WorkforcePicker } from '../components/forms/WorkforcePicker'
-import { isInternalProject, projectService, type ApprovalWorkflow, type BillingContract, type BillingType, type BusinessPartnerOption, type CreateBillingDueDatesBatchItem, type CreateBillingItemsBatchItem, type CreateBillingPlanRequest, type CreateDemandRequest, type CreateWorkPackageRequest, type Option, type ProjectBillingResponse, type ProjectMasterData, type ProjectServicePrice, type ProjectWorkspaceResponse, type WorkPackageDemandDetailsResponse, type WorkforcePerson } from '../services/projectService'
+import { isInternalProject, limitedMap, projectService, type ApprovalWorkflow, type BillingContract, type BillingType, type BusinessPartnerOption, type CreateBillingDueDatesBatchItem, type CreateBillingItemsBatchItem, type CreateBillingPlanRequest, type CreateDemandRequest, type CreateWorkPackageRequest, type Option, type ProjectBillingResponse, type ProjectMasterData, type ProjectServicePrice, type ProjectWorkspaceResponse, type WorkPackageDemandDetailsResponse, type WorkforcePerson } from '../services/projectService'
 import { buildWorkPackageResultWorkbook, buildWorkPackageTemplateWorkbook, type WorkPackageResultExportRow, type WorkPackageTemplateExistingRow, type WorkPackageTemplateInput } from '../utils/workPackageTemplateWorkbook'
 import { buildDemandLiveLookup, classifyDemandProjectStage, createDemandResultWorkbook, createDemandTemplateWorkbook, DEMAND_BUSINESS_UNITS, evaluateDemandAgainstLiveSap, groupSapDemandsForBulk, NO_MAPPED_DELIVERY_ORG_LABEL, type DemandRowComparisonResult, type DemandTemplateExistingRow, type GroupedSapDemand } from '../utils/demandTemplateWorkbook'
 import { buildBillingResultWorkbook, buildBillingTemplateWorkbook, formatBillingWorkPackageLabel, isServiceWorkPackageType, type BillingResultExportRow, type BillingTemplateExistingRow, type BillingTemplateWorkPackage } from '../utils/billingTemplateWorkbook'
@@ -25,6 +25,8 @@ type BillingPlanItemUpdated = { projectId: string; contractId: string; dueDates:
 export type WorkspaceDirtyRequest = { register: (check: () => boolean) => void }
 type WorkPackageCopyOptions = { blockedFunctions: boolean; workItem: boolean; team: boolean; requestedResources: boolean; additionalResources: boolean; expenses: boolean; attachments: boolean }
 const defaultWorkPackageCopyOptions: WorkPackageCopyOptions = { blockedFunctions: false, workItem: true, team: true, requestedResources: true, additionalResources: true, expenses: true, attachments: false }
+let xlsxModulePromise: Promise<typeof import('xlsx-js-style')> | undefined
+const loadXlsx = () => xlsxModulePromise ??= import('xlsx-js-style')
 const blankWorkPackage = (): WorkPackageFormState => ({ projectId: '', type: '', workPackageName: '', description: '', startDate: '', endDate: '', unitId: '', unitQuantity: '' })
 const numeric = (value?: string | number | null) => { const parsed = Number(value); return Number.isFinite(parsed) ? parsed : 0 }
 const localIsoDate = (date = new Date()) =>
@@ -40,8 +42,12 @@ const excelDateValue = (value: string | number | Date) => {
     return validCalendarIso(value.getFullYear(), value.getMonth() + 1, value.getDate())
   }
   if (typeof value === 'number' && value > 0) {
-    const date = XLSX.SSF.parse_date_code(value)
-    return date ? validCalendarIso(date.y, date.m, date.d) : ''
+    if (!Number.isFinite(value)) return ''
+    const wholeDays = Math.floor(value)
+    if (wholeDays === 60) return ''
+    const serialDays = wholeDays > 60 ? wholeDays - 1 : wholeDays
+    const date = new Date(Date.UTC(1899, 11, 31) + serialDays * 86_400_000)
+    return validCalendarIso(date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate())
   }
   const text = String(value ?? '').trim()
   if (!text) return ''
@@ -68,9 +74,53 @@ const excelDateValue = (value: string | number | Date) => {
 }
 type WorkPackageBudgetSummary = { status: 'staffed' | 'partial' | 'unstaffed'; effort: number; staffedEffort: number; cost: number; revenue: number; revenueUnavailable?: boolean; margin?: number | null; workItems: WorkPackageDemandDetailsResponse['workItems']; availableWorkItems: NonNullable<WorkPackageDemandDetailsResponse['availableWorkItems']>; serviceDetails: WorkPackageDemandDetailsResponse['serviceDetails'] }
 
-async function fetchWorkPackageBudgetSummary(projectId: string, workPackage: { id: string; name: string; type?: string }, currency: string): Promise<WorkPackageBudgetSummary> {
+type BudgetPackage = { id: string; name: string; type?: string }
+
+// Billing publishes a fresh work-package array to Budget while exporting it.
+// Share only this refresh, never reuse a read from an earlier workspace.
+type RefreshGroup = ReturnType<typeof projectService.readBudgetGroup>
+const billingRefreshes = new WeakMap<BudgetPackage[], Map<number, RefreshGroup>>()
+
+// Keep the same two shared slots for overview summaries and fresh template reads.
+// Process one group at a time per worker without nesting limitedMap calls.
+async function mapBudgetPackages<T extends BudgetPackage, R>(
+  projectId: string,
+  packages: T[],
+  read: (item: T, details?: WorkPackageDemandDetailsResponse) => Promise<R>,
+  signal: AbortSignal = new AbortController().signal,
+): Promise<R[]> {
+  const size = packages.length > 10 ? 10 : 1
+  const groups = Array.from({ length: Math.ceil(packages.length / size) }, (_, index) => packages.slice(index * size, (index + 1) * size))
+  const refresh = billingRefreshes.get(packages)
+  const results = await limitedMap(groups, async (group, index) => {
+    signal.throwIfAborted()
+    let pending = refresh?.get(index)
+    if (pending) refresh?.delete(index)
+    else if (group.length > 1) {
+      // A tab switch may cancel Budget while the template still needs these rows.
+      pending = projectService.readBudgetGroup(projectId, group, refresh ? new AbortController().signal : signal)
+      refresh?.set(index, pending)
+    }
+    const rows = await pending
+    const entries: R[] = []
+    for (const [index, item] of group.entries()) {
+      signal.throwIfAborted()
+      entries.push(await read(item, rows?.[index] ?? undefined))
+    }
+    return entries
+  }, signal)
+  return results.flat()
+}
+
+function loadBudgetEntries(projectId: string, packages: BudgetPackage[], currency: string, signal: AbortSignal) {
+  return mapBudgetPackages(projectId, packages, async (item, details) =>
+    [item.id, await fetchWorkPackageBudgetSummary(projectId, item, currency, signal, details)] as const, signal)
+}
+
+async function fetchWorkPackageBudgetSummary(projectId: string, workPackage: { id: string; name: string; type?: string }, currency: string, signal?: AbortSignal, loaded?: WorkPackageDemandDetailsResponse): Promise<WorkPackageBudgetSummary> {
   try {
-    const details = await projectService.getWorkPackageDemandDetails({ projectId, id: workPackage.id, name: workPackage.name, type: workPackage.type })
+    const details = loaded ?? await projectService.getWorkPackageDemandDetails({ projectId, id: workPackage.id, name: workPackage.name, type: workPackage.type }, signal)
+    signal?.throwIfAborted()
     const demands = details.team || []
     const teamRows = demands.filter(item => item.type === 'team')
     // Match the Team table in WorkPackageDetail: repeated demand lines for the
@@ -314,13 +364,13 @@ export function ProjectWorkspace({ workspace, initialProjectId = '', initialTab 
   const [projectMasterData, setProjectMasterData] = useState<ProjectMasterData | null>(null)
   const [workforceOptions, setWorkforceOptions] = useState<WorkforcePerson[]>([])
   const [paymentTermCatalog, setPaymentTermCatalog] = useState<Array<{ value: string; label: string }>>([])
-  const refreshMasterData = () => {
-    void projectService.getMasterData(true).then(setProjectMasterData).catch(() => {
+  const refreshMasterData = (manual = true) => {
+    void projectService.getMasterData(manual).then(setProjectMasterData).catch(() => {
       onMessage({ type: 'error', title: 'Refresh failed', message: 'Unable to refresh master data from SAP.' })
     })
   }
   const refreshPartners = () => {
-    refreshMasterData()
+    refreshMasterData(false)
     void projectService.getWorkforce(true).then(data => setWorkforceOptions(data.workforce || [])).catch(() => {
       onMessage({ type: 'error', title: 'Refresh failed', message: 'Unable to refresh workforce data from SAP.' })
     })
@@ -366,10 +416,12 @@ export function ProjectWorkspace({ workspace, initialProjectId = '', initialTab 
     const packages = workspace?.workPackages || []
     const currency = workspace?.project.currency || ''
     if (!projectId) return
-    let cancelled = false
-    Promise.all(packages.map(async workPackage => [workPackage.id, await fetchWorkPackageBudgetSummary(projectId, workPackage, currency)] as const))
-      .then(entries => { if (!cancelled) setWorkPackageSummaries(Object.fromEntries(entries)) })
-    return () => { cancelled = true }
+    const controller = new AbortController()
+    const { signal } = controller
+    void loadBudgetEntries(projectId, packages, currency, signal)
+      .then(entries => { if (!signal.aborted) setWorkPackageSummaries(Object.fromEntries(entries)) })
+      .catch(error => { if (!signal.aborted) console.error('Budget summary load failed', error) })
+    return () => controller.abort()
   }, [workspace?.project.id, workspace?.project.currency, workspace?.workPackages])
   useEffect(() => { onTabChange?.(tab) }, [tab, onTabChange])
   useEffect(() => { onDirtyChange(editingProject); return () => onDirtyChange(false) }, [editingProject, onDirtyChange])
@@ -419,18 +471,20 @@ export function ProjectWorkspace({ workspace, initialProjectId = '', initialTab 
     const targetProjectId = initialProjectId.trim() || workspace?.project.id || ''
     if (!targetProjectId) { setWorkspaceLoading(false); return }
     let cancelled = false
+    const controller = new AbortController()
     setWorkspaceLoading(true)
-    const masterDataRequest = projectService.getMasterData(true).then(data => {
+    const workspaceRequest = projectService.getWorkspace(targetProjectId, controller.signal)
+    const masterDataRequest = projectService.getMasterData(false, controller.signal).then(data => {
       if (!cancelled) setProjectMasterData(data)
       return data
     }).catch(() => null)
-    const workforceRequest = projectService.getWorkforce(true).then(data => {
+    const workforceRequest = projectService.getWorkforce(true, controller.signal).then(data => {
       const workforce = data.workforce || []
       if (!cancelled) setWorkforceOptions(workforce)
       return workforce
     }).catch(() => [])
 
-    projectService.getWorkspace(targetProjectId)
+    workspaceRequest
       .then(nextWorkspace => {
         if (cancelled) return
         setProjectDraft(nextWorkspace.project)
@@ -447,7 +501,7 @@ export function ProjectWorkspace({ workspace, initialProjectId = '', initialTab 
         if (!cancelled) onMessage({ type: 'error', title: 'Project fetch failed', message: error instanceof ApiError ? error.message : 'Unable to fetch project details from SAP.' })
       })
       .finally(() => { if (!cancelled) setWorkspaceLoading(false) })
-    return () => { cancelled = true }
+    return () => { cancelled = true; controller.abort() }
   }, [initialProjectId || workspace?.project.id])
   const hasProject = Boolean(projectDraft)
   useEffect(() => {
@@ -659,7 +713,7 @@ export function ProjectWorkspace({ workspace, initialProjectId = '', initialTab 
     return <div className={billingDetailOpen ? "workspace-billing-item-detail-mode" : ""}><div className="breadcrumb">Project Management / {approvalMode ? 'Approvals / Project Details' : 'Project Workspace'}</div>{workspace && projectDraft && <ProjectDetails data={{ ...workspace, project: projectDraft }} plannedSummary={hasWorkPackageTotals ? workPackageTotals : undefined} soldRevenueOverride={soldRevenue} hideRevenue={internalProject} editing={false} onChange={() => undefined} />}<div className="tabs workspace-tabs" role="tablist" aria-label="Project workspace sections">{visibleTabs.map(({ label, icon }) => {
       const disabled = label === 'Billing' && billingDisabled
       return <button key={label} type="button" className={`tab workspace-tab ${tab === label && !disabled ? 'active' : ''} ${disabled ? 'disabled' : ''}`} onClick={() => { if (!disabled) setTab(label) }} role="tab" aria-selected={tab === label && !disabled} aria-disabled={disabled} disabled={disabled}><WorkspaceTabIcon name={icon} />{label}</button>
-    })}</div><div className="workspace-content">{!workspace || !projectDraft ? workspaceLoading ? <div className="card empty workspace-loading-card" role="status" aria-live="polite"><span className="sap-loading-dots" aria-hidden="true"><i /><i /><i /></span><span>Loading project data from SAP...</span></div> : <div className="card empty">Select a project from <strong>Project Overview</strong> to view its SAP data.</div> : <>{workspace && projectDraft && <div style={{ display: tab === 'Project Information' ? 'contents' : 'none' }}><FullProjectDetails refreshOptions={refreshMasterData} refreshPaymentTerms={() => {
+    })}</div><div className="workspace-content">{!workspace || !projectDraft ? workspaceLoading ? <div className="card empty workspace-loading-card" role="status" aria-live="polite"><span className="sap-loading-dots" aria-hidden="true"><i /><i /><i /></span><span>Loading project data from SAP...</span></div> : <div className="card empty">Select a project from <strong>Project Overview</strong> to view its SAP data.</div> : <>{workspace && projectDraft && <div style={{ display: tab === 'Project Information' ? 'contents' : 'none' }}><FullProjectDetails refreshOptions={() => refreshMasterData(false)} refreshPaymentTerms={() => {
       void projectService.getPaymentTermOptions().then(setPaymentTermCatalog).catch(() => {
         onMessage({ type: 'error', title: 'Refresh failed', message: 'Unable to refresh payment terms from SAP.' })
       })
@@ -1087,7 +1141,6 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
   const [demandBulkValidating, setDemandBulkValidating] = useState(false)
   const [demandBulkProgress, setDemandBulkProgress] = useState(0)
   const [demandBulkProgressLabel, setDemandBulkProgressLabel] = useState('Posting demand records')
-  const demandWorkbookBuffer = useRef<ArrayBuffer | null>(null)
   const demandPreservedRows = useRef<DemandBulkRow[]>([])
   const demandMasterDataRef = useRef<ProjectMasterData | null>(null)
   const [downloadingDemandTemplate, setDownloadingDemandTemplate] = useState(false)
@@ -1125,7 +1178,7 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
     const [liveWorkspace, liveMaster] = await Promise.all([
       fetchFresh ? projectService.getWorkspace(projectId).catch(() => null) : Promise.resolve(null),
       fetchFresh
-        ? projectService.getMasterData(true).catch(() => null)
+        ? projectService.getMasterData().catch(() => null)
         : (serviceUnits.length ? Promise.resolve(null) : projectService.getMasterData().catch(() => null)),
     ])
     if (liveMaster) {
@@ -1147,12 +1200,10 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
       ? sortedPackages.filter(item => item.type === 'service' && (!item.unitId || !item.unitQuantity || Number(item.unitQuantity) <= 0))
       : []
     if (servicePackagesNeedingDetails.length) {
-      const detailResults = await Promise.all(
-        servicePackagesNeedingDetails.map(async wp => {
-          const details = await projectService.getWorkPackageDemandDetails({ projectId, id: wp.id, name: wp.name, type: 'service' }).catch(() => null)
+      const detailResults = await mapBudgetPackages(projectId, servicePackagesNeedingDetails, async (wp, loaded) => {
+          const details = loaded ?? await projectService.getWorkPackageDemandDetails({ projectId, id: wp.id, name: wp.name, type: 'service' }).catch(() => null)
           return [wp.id, details?.serviceDetails || null] as const
-        }),
-      )
+        })
       for (const [wpId, sd] of detailResults) {
         if (sd) {
           serviceDetailMap.set(wpId, {
@@ -1215,7 +1266,9 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
       setDownloadingWorkPackageTemplate(false)
     }
   }
-  const downloadInternalWorkPackageTemplate = () => {
+const downloadInternalWorkPackageTemplate = async () => {
+  try {
+    const XLSX = await loadXlsx()
     const sheet = XLSX.utils.aoa_to_sheet([
       ['Name', 'Description', 'Duration Start Date', 'Duration End Date', 'Work Item'],
       ['Example work package', '', projectStartDate, projectEndDate, ''],
@@ -1223,8 +1276,11 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
     const workbook = XLSX.utils.book_new()
     XLSX.utils.book_append_sheet(workbook, sheet, 'Upload Data')
     XLSX.writeFile(workbook, 'Internal_Work_Package_Upload.xlsx')
+  } catch (error) {
+    onMessage({ type: 'error', title: 'Template download failed', message: error instanceof Error ? error.message : 'Unable to generate the work package template.' })
   }
-  const downloadBulkResult = (rows = bulkRows) => {
+}
+const downloadBulkResult = async (rows = bulkRows) => {
     if (!rows.length && !bulkPreservedRows.current.length) {
       onMessage({ type: 'error', title: 'Result download failed', message: 'Upload the work package workbook again to download results.' })
       return
@@ -1260,6 +1316,7 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
       ]
       const failed = countBulkFailed(exportRows.map(row => row.status))
       if (internalProject) {
+        const XLSX = await loadXlsx()
         const sheet = XLSX.utils.aoa_to_sheet([
           ['Work Package ID', 'Name', 'Description', 'Duration Start Date', 'Duration End Date', 'Work Item', 'Status', 'Reason'],
           ...exportRows.map(row => [row.workPackageId, row.name, row.description, row.startDate, row.endDate, row.workItem || '', row.status, row.reason]),
@@ -1364,7 +1421,7 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
     setDownloadingDemandTemplate(true)
     try {
       const [freshMasterData, freshWorkspace] = await Promise.all([
-        projectService.getMasterData(true).catch(() => null),
+        projectService.getMasterData().catch(() => null),
         projectService.getWorkspace(projectId).catch(() => null),
       ])
       const liveMasterData = freshMasterData || masterData || demandMasterDataRef.current
@@ -1383,17 +1440,15 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
         ...Object.values(workItemDrafts).flat(),
         ...Object.values(budgetSummaries).flatMap(summary => [...(summary.workItems || []), ...(summary.availableWorkItems || [])]),
       ]
-      const fetchedDetailsEntries = await Promise.all(
-        livePackages.map(async pkg => {
-          const details = await projectService.getWorkPackageDemandDetails({
+      const fetchedDetailsEntries = await mapBudgetPackages(projectId, livePackages, async (pkg, loaded) => {
+          const details = loaded ?? await projectService.getWorkPackageDemandDetails({
             projectId,
             id: pkg.id,
             name: pkg.name,
             type: pkg.type,
           }).catch(() => null)
           return { pkg, details }
-        }),
-      )
+        })
       const fetchedWorkItems: WorkPackageDemandDetailsResponse['workItems'] = []
       for (const { details } of fetchedDetailsEntries) {
         if (details) {
@@ -1531,8 +1586,8 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
   const parseDemandBulkFile = async (file?: File) => {
     if (!file) return
     try {
+    const XLSX = await loadXlsx()
       const buffer = await file.arrayBuffer()
-      demandWorkbookBuffer.current = buffer
       const book = XLSX.read(buffer, { type: 'array', cellDates: true, cellStyles: true })
       const sheet = book.Sheets['Upload Data']
       if (!sheet) throw new Error('Use the provided template and keep the sheet named “Upload Data”.')
@@ -1897,7 +1952,7 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
 
       // Phase 2: Live SAP fetch + full Zero-Snapshot live comparison + validation + live Cost/Revenue rate lookup
       const [freshMasterData, freshWorkspace] = await Promise.all([
-        projectService.getMasterData(true).catch(() => null),
+        projectService.getMasterData().catch(() => null),
         projectService.getWorkspace(projectId).catch(() => null),
       ])
       const liveMasterData = freshMasterData || masterData || demandMasterDataRef.current
@@ -1925,7 +1980,7 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
 
       const failedDemandFetchWpIds: string[] = []
       // Fetch ALL work packages in this project so every existing Demand ID (across any WP) is verified live against SAP
-      await Promise.all(livePackages.map(async pkg => {
+      await limitedMap(livePackages, async pkg => {
         const details = await projectService.getWorkPackageDemandDetails({
           projectId,
           id: pkg.id,
@@ -1939,7 +1994,7 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
         liveDemandsByWp.set(pkg.id, details.team || [])
         allLiveGroupedDemands.push(...groupSapDemandsForBulk(projectId, pkg.id, pkg.name, details.team))
         extraWorkItems.push(...(details.workItems || []), ...(details.availableWorkItems || []))
-      }))
+      })
       if (failedDemandFetchWpIds.length) {
         throw new Error(`Could not load live SAP demands for work package${failedDemandFetchWpIds.length === 1 ? '' : 's'} ${failedDemandFetchWpIds.join(', ')}. Please try uploading again so existing demands are not duplicated.`)
       }
@@ -2376,7 +2431,7 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
         }
         const costResults = new Map<string, { rate: string; currency: string }>()
         const costEntries = [...costLookupMap.entries()]
-        const costPromise = Promise.all(costEntries.map(async ([key, sampleRow]) => {
+        const costPromise = limitedMap(costEntries, async ([key, sampleRow]) => {
           const result = await projectService.getDemandCostRate({
             includeStandardCost: true,
             projectId,
@@ -2395,7 +2450,7 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
             rate: String(Math.round(numericRate * 100) / 100),
             currency: result?.currency || liveCurrency,
           })
-        }))
+        })
         const revenuePromise = revenueTargetRows.length
           ? projectService.recalculateDemandRevenueRates({
             projectId,
@@ -2478,10 +2533,10 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
     const refreshAffectedSummaries = async () => {
       if (!affectedWorkPackageIds.size) return
       const targetPackages = all.filter(item => affectedWorkPackageIds.has(item.id))
-      const refreshedEntries = await Promise.all(targetPackages.map(async item => [
+      const refreshedEntries = await limitedMap(targetPackages, async item => [
         item.id,
         await fetchWorkPackageBudgetSummary(projectId, { id: item.id, name: item.name, type: item.type }, projectCurrency),
-      ] as const))
+      ] as const)
       onBudgetSummariesChange(current => ({ ...current, ...Object.fromEntries(refreshedEntries) }))
       window.dispatchEvent(new CustomEvent('demand-set-bulk-updated', { detail: { projectId, workPackageIds: [...affectedWorkPackageIds] } }))
     }
@@ -2752,7 +2807,7 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
       const liveGroupedByWp = new Map<string, GroupedSapDemand[]>()
       const allLiveGrouped: GroupedSapDemand[] = []
 
-      await Promise.all(affectedWpIds.map(async wpId => {
+      await limitedMap(affectedWpIds, async wpId => {
         const pkg = all.find(item => item.id.trim().toUpperCase() === wpId.trim().toUpperCase())
         const sampleRow = demandBulkRows.find(r => r.workPackageId.trim().toUpperCase() === wpId.trim().toUpperCase())
         const details = await projectService.getWorkPackageDemandDetails({
@@ -2766,7 +2821,7 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
           liveGroupedByWp.set(wpId.trim().toUpperCase(), grouped)
           allLiveGrouped.push(...grouped)
         }
-      }))
+      })
 
       const liveByDemandId = buildDemandLiveLookup(allLiveGrouped)
       const normBill = (value: string) => (value.trim().toLowerCase().includes('non') ? 'NON_BILL' : 'BILL')
@@ -2838,10 +2893,10 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
         setDemandBulkProgress(100)
         const targetPackages = all.filter(item => affectedWpIds.some(id => id.trim().toUpperCase() === item.id.trim().toUpperCase()))
         if (targetPackages.length) {
-          const refreshedEntries = await Promise.all(targetPackages.map(async item => [
+          const refreshedEntries = await limitedMap(targetPackages, async item => [
             item.id,
             await fetchWorkPackageBudgetSummary(projectId, { id: item.id, name: item.name, type: item.type }, projectCurrency),
-          ] as const))
+          ] as const)
           onBudgetSummariesChange(current => ({ ...current, ...Object.fromEntries(refreshedEntries) }))
           window.dispatchEvent(new CustomEvent('demand-set-bulk-updated', { detail: { projectId, workPackageIds: affectedWpIds } }))
         }
@@ -2875,6 +2930,7 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
   const parseBulkFile = async (file?: File) => {
     if (!file) return
     try {
+    const XLSX = await loadXlsx()
       const buffer = await file.arrayBuffer()
       const workbook = XLSX.read(buffer, { type: 'array', cellDates: false, cellNF: true })
       const sheet = workbook.Sheets['Upload Data']
@@ -2918,7 +2974,7 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
       const parseStrictWpDateCell = (rawVal: string | number | Date, rowNumber1Based: number, colIdx: number): { iso: string; plainNumber?: boolean } => {
         if (rawVal === '' || rawVal == null) return { iso: '' }
         const cellAddr = colIdx >= 0 ? XLSX.utils.encode_cell({ r: rowNumber1Based - 1, c: colIdx }) : ''
-        const cellObj = cellAddr ? (sheet[cellAddr] as XLSX.CellObject | undefined) : undefined
+        const cellObj = cellAddr ? (sheet[cellAddr] as CellObject | undefined) : undefined
         if (typeof rawVal === 'number') {
           if (rawVal < 36526 || rawVal > 109574) {
             return { iso: '', plainNumber: true }
@@ -3761,11 +3817,12 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
     } finally { setCopying(false) }
   }
   useEffect(() => {
-    let cancelled = false
-    Promise.all(created.map(async workPackage => [workPackage.id, await fetchWorkPackageBudgetSummary(projectId, workPackage, projectCurrency)] as const)).then(entries => {
-      if (!cancelled && entries.length) onBudgetSummariesChange(current => ({ ...current, ...Object.fromEntries(entries) }))
-    })
-    return () => { cancelled = true }
+    const controller = new AbortController()
+    const { signal } = controller
+    void loadBudgetEntries(projectId, created, projectCurrency, signal).then(entries => {
+      if (!signal.aborted && entries.length) onBudgetSummariesChange(current => ({ ...current, ...Object.fromEntries(entries) }))
+    }).catch(error => { if (!signal.aborted) console.error('New package summary load failed', error) })
+    return () => controller.abort()
   }, [existing, created, projectId, projectCurrency, onBudgetSummariesChange])
   const resourcePackages = all.filter(item => item.type === 'resource')
   const servicePackages = all.filter(item => item.type === 'service')
@@ -3863,7 +3920,7 @@ function WorkPackages({ internalProject, onOpen, onMessage, existing, created, s
       }
       if (changedWorkItems.length) {
         await new Promise(resolve => window.setTimeout(resolve, 1200))
-        const refreshed = await Promise.all(changedWorkItems.map(async item => [item.id, await fetchWorkPackageBudgetSummary(projectId, { ...item, name: drafts[item.id]?.name.trim() || item.name }, projectCurrency)] as const))
+        const refreshed = await limitedMap(changedWorkItems, async item => [item.id, await fetchWorkPackageBudgetSummary(projectId, { ...item, name: drafts[item.id]?.name.trim() || item.name }, projectCurrency)] as const)
         onBudgetSummariesChange(current => ({ ...current, ...Object.fromEntries(refreshed) }))
       }
       return true
@@ -4146,9 +4203,21 @@ function useProjectBilling(projectId: string, trackDeletedItems = false, active 
   return { data, error, loading }
 }
 
+const moneyFormatters = new Map<string, Intl.NumberFormat>()
 function moneyLocale(currency: string) { return currency.trim().toUpperCase() === 'INR' ? 'en-IN' : undefined }
+function moneyFormatter(currency: string, minimumFractionDigits = 0, maximumFractionDigits = 2) {
+  const locale = moneyLocale(currency)
+  const key = `${locale || 'default'}:${minimumFractionDigits}:${maximumFractionDigits}`
+  let formatter = moneyFormatters.get(key)
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale, { minimumFractionDigits, maximumFractionDigits })
+    if (moneyFormatters.size >= 32) moneyFormatters.clear()
+    moneyFormatters.set(key, formatter)
+  }
+  return formatter
+}
 function billingAmountFormatter(currency: string) {
-  return new Intl.NumberFormat(moneyLocale(currency), { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  return moneyFormatter(currency, 2, 2)
 }
 function billingMoney(value: string | number, currency: string) { const amount = Number(value); return Number.isFinite(amount) ? `${billingAmountFormatter(currency).format(amount)} ${currency}` : '-' }
 function BillingAmountInput({ value, currency, onChange }: { value: string; currency: string; onChange: (value: string) => void }) {
@@ -4188,7 +4257,7 @@ function BillingAmountInput({ value, currency, onChange }: { value: string; curr
     }}
   />
 }
-function compactBudgetMoney(value: string | number, currency: string) { const amount = Number(value); return Number.isFinite(amount) ? `${amount.toLocaleString(moneyLocale(currency), { maximumFractionDigits: 2 })} ${currency}`.trim() : '-' }
+function compactBudgetMoney(value: string | number, currency: string) { const amount = Number(value); return Number.isFinite(amount) ? `${moneyFormatter(currency).format(amount)} ${currency}`.trim() : '-' }
 function billingWorkPackages(items: Array<{ id: string; name: string }>) { return items.map(item => item.name).filter(Boolean).join(', ') || '-' }
 function billingWorkPackageNameRows(items: Array<{ id: string; name: string }>) {
   const names = items.map(item => item.name).filter(Boolean)
@@ -4644,10 +4713,9 @@ function Billing({ active, workPackages, createdWorkPackages, projectId, project
     effectiveCurrency: string,
   ): Promise<Record<string, { plannedRevenue: number | null }>> => {
     const targetCurrency = currencyCode(effectiveCurrency)
-    const entries = await Promise.all(
-      wps.map(async wp => {
+    const entries = await mapBudgetPackages(projectId, wps, async (wp, loaded) => {
         try {
-          const details = await projectService.getWorkPackageDemandDetails({
+          const details = loaded ?? await projectService.getWorkPackageDemandDetails({
             projectId,
             id: wp.id,
             name: wp.name,
@@ -4679,8 +4747,7 @@ function Billing({ active, workPackages, createdWorkPackages, projectId, project
             : null
           return [wp.id, { plannedRevenue: fallback }] as const
         }
-      }),
-    )
+      })
     return Object.fromEntries(entries)
   }
   const downloadBillingSampleTemplate = async () => {
@@ -4692,6 +4759,9 @@ function Billing({ active, workPackages, createdWorkPackages, projectId, project
         projectService.getBilling(projectId).catch(() => null),
       ])
       if (freshWorkspace?.workPackages) {
+        if (freshWorkspace.workPackages.length > 10 && onWorkPackagesChange) {
+          billingRefreshes.set(freshWorkspace.workPackages, new Map())
+        }
         onWorkPackagesChange?.(freshWorkspace.workPackages)
       }
       if (freshBilling) {
@@ -4706,9 +4776,10 @@ function Billing({ active, workPackages, createdWorkPackages, projectId, project
       }
       const effectiveCurrency = currencyCode(freshWorkspace?.project?.currency || projectCurrency) || projectCurrency || 'INR'
       const liveWpSource = freshWorkspace?.workPackages?.length
-        ? freshWorkspace.workPackages.map(wp => ({ id: wp.id, name: wp.name, type: wp.type }))
+        ? freshWorkspace.workPackages
         : billingWorkPackageChoices
       const liveSummaries = await fetchLiveBillingWorkPackageSummaries(liveWpSource, effectiveCurrency)
+        .finally(() => { billingRefreshes.delete(liveWpSource) })
       const templateWps: BillingTemplateWorkPackage[] = liveWpSource.map(wp => {
         const rev = liveSummaries[wp.id]?.plannedRevenue
         return {
@@ -4877,6 +4948,7 @@ function Billing({ active, workPackages, createdWorkPackages, projectId, project
     setBillingBulkFeedback('')
     setBillingBulkProgress(0)
     try {
+    const XLSX = await loadXlsx()
       const book = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: true })
       const targetSheetName = book.SheetNames.find(name => name.trim().toLowerCase() === 'upload data') || book.SheetNames[0]
       const sheet = book.Sheets[targetSheetName]
@@ -5850,7 +5922,7 @@ function ServicePriceListPage({ projectId, projectName, prices, options, loading
 
 function formatServicePrice(value: string | number, currency: string) {
   const amount = Number(value)
-  return Number.isFinite(amount) ? amount.toLocaleString(moneyLocale(currency), { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '-'
+  return Number.isFinite(amount) ? moneyFormatter(currency, 2, 2).format(amount) : '-'
 }
 
 function BillingItemDetails({ projectId, contract, index, projectCurrency, editing, onInstructionsChange, onDraftDueDatesChange }: { onDraftDueDatesChange?: Dispatch<SetStateAction<DueDateRow[]>>; projectId: string; contract: BillingContract; index: number; projectCurrency: string; editing: boolean; onInstructionsChange: (value: string) => void }) {
@@ -6170,6 +6242,7 @@ function BillingDueDates({ projectId, projectName, projectCurrency, projectStart
     const isStale = () => dueDateParseSeqRef.current !== parseSeq
     setBulkFeedback('')
     try {
+    const XLSX = await loadXlsx()
       const book = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: false, cellNF: true })
       if (isStale()) return
       const sheetName = book.SheetNames.find(name => {
@@ -6444,7 +6517,7 @@ function BillingDueDates({ projectId, projectName, projectCurrency, projectStart
           }
           if (rowNumber1Based != null && colIdx != null && colIdx >= 0) {
             const cellAddr = XLSX.utils.encode_cell({ r: rowNumber1Based - 1, c: colIdx })
-            const cellObj = sheet[cellAddr] as XLSX.CellObject | undefined
+            const cellObj = sheet[cellAddr] as CellObject | undefined
             if (cellObj?.w && /^\d+(?:\.\d+)?$/.test(cellObj.w.trim())) {
               return { iso: '', plainNumber: true }
             }
@@ -7941,7 +8014,7 @@ function BillingContractDueDates({ projectId, contract, index, projectCurrency, 
   const payloadFor = (item: DueDateDraft): CreateBillingPlanRequest => ({ projectId, salesOrderId: contract.salesOrderId, billingType: item.billingType, workPackageId, customerPurchaseOrderDate: localIsoDate(), expectedNetAmount: item.amount || contract.amountToBill || '0', transactionCurrency: projectCurrency, salesOrderItem: contract.id || String(index + 1), underlyingPurchaseOrderItem: '', salesOrderItemText: contract.description || contract.contractType, billingPlanBillingDate: item.date, billingPlanAmount: item.amount || '0', billingPlanItemDescription: item.note, billingPlanItemUsage: item.itemUsage, billingPlanServiceStartDate: item.serviceStart, billingPlanServiceEndDate: item.serviceEnd })
   const openCreate = () => { window.dispatchEvent(new Event('billing-request-edit')); if (isDraft ? !contractType : !workPackageId) { setFeedback(isDraft ? 'Select a contract type in Billing first.' : 'This contract has no work package to bill.'); return }; const id = `due-${Date.now()}-${Math.random().toString(36).slice(2)}`; const newDraft: DueDateDraft = emptyDueDateDraft(); if (!isDraft) setPendingDueDates(current => [...current, { id, draft: newDraft }]); setRows(current => [...current, { date: '', itemUsage: '', note: '', processingStatus: 'Open', amount: '0', currency: projectCurrency, serviceStart: '', serviceEnd: '', draftId: id, billingType: 'fixed' }]) }
   const openCopy = () => { if (selected == null || !rows[selected]) return; window.dispatchEvent(new Event('billing-request-edit')); const row = rows[selected]; const id = `due-${Date.now()}-${Math.random().toString(36).slice(2)}`; const newDraft: DueDateDraft = { billingType: row.serviceStart || row.serviceEnd ? 'periodic' : 'fixed', date: dateInputValue(row.date), itemUsage: row.itemUsage || '', note: row.note || '', amount: row.amount || '', serviceStart: dateInputValue(row.serviceStart), serviceEnd: dateInputValue(row.serviceEnd) }; if (!isDraft) setPendingDueDates(current => [...current, { id, draft: newDraft }]); setRows(current => [...current, { date: newDraft.date, itemUsage: newDraft.itemUsage, note: newDraft.note, processingStatus: 'Open', amount: newDraft.amount || '0', currency: projectCurrency, serviceStart: newDraft.serviceStart, serviceEnd: newDraft.serviceEnd, draftId: id, billingType: newDraft.billingType }]) }
-  const bulkUpload = async (file?: File) => { if (!file) return; setWorking(true); setFeedback(''); try { const book = XLSX.read(await file.arrayBuffer(), { type: 'array' }); const values = XLSX.utils.sheet_to_json<Array<string | number>>(book.Sheets[book.SheetNames[0]], { header: 1, defval: '' }); const drafts = values.slice(1).filter(row => row.some(value => String(value).trim())).map(row => ({ date: String(row[0] || ''), itemUsage: String(row[1] || ''), note: String(row[2] || ''), amount: String(row[3] || ''), serviceStart: String(row[4] || ''), serviceEnd: String(row[5] || ''), billingType: (['fixed', 'timeAndMaterials', 'periodic', 'usageBased'].includes(String(row[6])) ? String(row[6]) : 'fixed') as DueDateDraft['billingType'] })); if (drafts.some(item => !item.date || !workPackageId)) throw new Error(!workPackageId ? 'This contract has no work package to bill.' : 'Every billing due date needs a date.'); const pending = drafts.map(item => ({ id: `due-${Date.now()}-${Math.random().toString(36).slice(2)}`, draft: item })); setPendingDueDates(current => [...current, ...pending]); setRows(current => [...current, ...pending.map(({ id, draft: item }) => ({ date: item.date, itemUsage: item.itemUsage, note: item.note, processingStatus: 'Open', amount: item.amount || '0', currency: projectCurrency, serviceStart: item.serviceStart, serviceEnd: item.serviceEnd, draftId: id, billingType: item.billingType }))]); setBulkOpen(false); setFeedback(`${drafts.length} due date(s) added to the edit session. Save the project to send them to SAP.`) } catch (reason) { setFeedback(reason instanceof Error ? reason.message : reason instanceof ApiError ? reason.message : 'Unable to process the billing-plan spreadsheet.') } finally { setWorking(false) } }
+const bulkUpload = async (file?: File) => { if (!file) return; setWorking(true); setFeedback(''); try { const XLSX = await loadXlsx(); const book = XLSX.read(await file.arrayBuffer(), { type: 'array' }); const values = XLSX.utils.sheet_to_json<Array<string | number>>(book.Sheets[book.SheetNames[0]], { header: 1, defval: '' }); const drafts = values.slice(1).filter(row => row.some(value => String(value).trim())).map(row => ({ date: String(row[0] || ''), itemUsage: String(row[1] || ''), note: String(row[2] || ''), amount: String(row[3] || ''), serviceStart: String(row[4] || ''), serviceEnd: String(row[5] || ''), billingType: (['fixed', 'timeAndMaterials', 'periodic', 'usageBased'].includes(String(row[6])) ? String(row[6]) : 'fixed') as DueDateDraft['billingType'] })); if (drafts.some(item => !item.date || !workPackageId)) throw new Error(!workPackageId ? 'This contract has no work package to bill.' : 'Every billing due date needs a date.'); const pending = drafts.map(item => ({ id: `due-${Date.now()}-${Math.random().toString(36).slice(2)}`, draft: item })); setPendingDueDates(current => [...current, ...pending]); setRows(current => [...current, ...pending.map(({ id, draft: item }) => ({ date: item.date, itemUsage: item.itemUsage, note: item.note, processingStatus: 'Open', amount: item.amount || '0', currency: projectCurrency, serviceStart: item.serviceStart, serviceEnd: item.serviceEnd, draftId: id, billingType: item.billingType }))]); setBulkOpen(false); setFeedback(`${drafts.length} due date(s) added to the edit session. Save the project to send them to SAP.`) } catch (reason) { setFeedback(reason instanceof Error ? reason.message : reason instanceof ApiError ? reason.message : 'Unable to process the billing-plan spreadsheet.') } finally { setWorking(false) } }
   return <section className={`billing-contract-section${editingDueDates && active ? ' editing-due-dates' : ''}`}><div className="billing-contract-heading"><div className="billing-contract-summary">
     <h3>{showDueDateCount ? `Billing Due Dates (${rows.length})` : <>
       <span className="billing-contract-type">{contract.contractType}</span>{index + 1}. &nbsp;

@@ -1,4 +1,4 @@
-import { currentUserHeaders, request } from '../config/api'
+import { ApiError, currentUserHeaders, request } from '../config/api'
 
 export type Option = {
 	code: string
@@ -413,15 +413,29 @@ export type ApprovalLevel = { level: number; roleId: string; roleName: string; b
 export type ApprovalWorkflow = { projectId: string; levels: ApprovalLevel[]; completed: boolean; rejected: boolean; currentLevel: number | null; currentStage: string; userLevel: number; userState: 'action_required' | 'waiting_on_earlier_level' | 'already_approved' | 'already_rejected' | 'fully_approved' | 'workflow_rejected'; canAct: boolean; history: Array<{ level: number; action: string; comment: string; actedAt: string; actor: string }> }
 export type ApprovalInboxItem = { project: ProjectListItem; approval: ApprovalWorkflow }
 
+type TermOptions = Array<{ value: string; label: string }>
+let paymentTerms: { value: TermOptions; until: number } | undefined
+let pendingTerms: Promise<TermOptions> | undefined
+let groupUnsupported = false
 let freshMasterDataRequest: Promise<ProjectMasterData> | undefined
 
 const pendingBillingRequests = new Map<string, Promise<ProjectBillingResponse>>()
 const billingResponseCache = new Map<string, { expiresAt: number; value: ProjectBillingResponse }>()
 
+function rememberBilling(projectId: string, value: ProjectBillingResponse) {
+	billingResponseCache.delete(projectId)
+	if (billingResponseCache.size >= 16) {
+		const oldest = billingResponseCache.keys().next().value
+		if (oldest !== undefined) billingResponseCache.delete(oldest)
+	}
+	billingResponseCache.set(projectId, { value, expiresAt: Date.now() + 15_000 })
+	return value
+}
+
 export const projectService = {
-	getDemandOptions: (type: 'team' | 'additional') => request<Option[]>(`/api/projects/demand-options?type=${type}`),
-	getMasterData: (fresh = false) => {
-		if (!fresh) return request<ProjectMasterData>('/api/projects/master-data')
+	getDemandOptions: (type: 'team' | 'additional' | 'expense' | 'service') => request<Option[]>(`/api/projects/demand-options?type=${type}`),
+	getMasterData: (fresh = false, signal?: AbortSignal) => {
+		if (!fresh) return request<ProjectMasterData>('/api/projects/master-data', { signal })
 		freshMasterDataRequest ??= request<ProjectMasterData>('/api/projects/master-data?refresh=true')
 			.finally(() => { freshMasterDataRequest = undefined })
 		return freshMasterDataRequest
@@ -435,39 +449,61 @@ export const projectService = {
 		const query = new URLSearchParams(params)
 		return request<CustomersLookupResponse>(`/api/projects/customers?${query.toString()}`)
 	},
-	getPaymentTermOptions: () =>
-		request<Array<{ value: string; label: string }>>('/api/projects/payment-terms?options=true'),
+	getPaymentTermOptions: () => {
+		if (paymentTerms && paymentTerms.until > Date.now()) return Promise.resolve(paymentTerms.value)
+		pendingTerms ??= request<TermOptions>('/api/projects/payment-terms?options=true', { priority: 'high' })
+			.then(value => {
+				if (value.length <= 5000) paymentTerms = { value, until: Date.now() + 30000 }
+				return value
+			}).finally(() => { pendingTerms = undefined })
+		return pendingTerms
+	},
+	readBudgetGroup: async (projectId: string, packages: Array<{ id: string; name: string; type?: string }>, signal: AbortSignal) => {
+		if (groupUnsupported) return undefined
+		try {
+			const data = await request<{ rows: Array<WorkPackageDemandDetailsResponse | null> }>('/api/work-packages/budget-read', {
+				method: 'POST', signal, priority: 'low',
+				body: JSON.stringify({ projectId, packages: packages.map(({ id, name, type }) => ({ id, name, type: type || '' })) }),
+			})
+			return data.rows?.length === packages.length ? data.rows : undefined
+		} catch (error) {
+			signal.throwIfAborted()
+			if (error instanceof ApiError && [404, 405].includes(error.status)) groupUnsupported = true
+			return undefined
+		}
+	},
 	getPaymentTerms: (params: { customerCode: string; companyCode: string }) => {
 		const query = new URLSearchParams(params)
 		return request<{ paymentTerms: string; paymentTermsName: string }>(`/api/projects/payment-terms?${query.toString()}`)
 	},
-	getWorkforce: (includeSbu = false) => request<WorkforceResponse>(
+	getWorkforce: (includeSbu = false, signal?: AbortSignal) => request<WorkforceResponse>(
 		includeSbu ? '/api/projects/workforce?includeSbu=true' : '/api/projects/workforce',
+		{ signal },
 	),
-	getWorkspace: (projectId: string) => request<ProjectWorkspaceResponse>(`/api/projects/workspace?projectId=${encodeURIComponent(projectId)}`),
+	getWorkspace: (projectId: string, signal?: AbortSignal) => request<ProjectWorkspaceResponse>(`/api/projects/workspace?projectId=${encodeURIComponent(projectId)}`, { signal, priority: 'high' }),
 	getBilling: (projectId: string, sharePending = false) => {
 		const url = `/api/projects/billing?projectId=${encodeURIComponent(projectId)}`
 		if (!sharePending) return request<ProjectBillingResponse>(url)
-			.then(value => { billingResponseCache.set(projectId, { value, expiresAt: Date.now() + 15_000 }); return value })
+			.then(value => rememberBilling(projectId, value))
 		const cached = billingResponseCache.get(projectId)
 		if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.value)
 		const pending = pendingBillingRequests.get(projectId)
 		if (pending) return pending
 		const result = request<ProjectBillingResponse>(`/api/projects/billing?projectId=${encodeURIComponent(projectId)}`)
-			.then(value => { billingResponseCache.set(projectId, { value, expiresAt: Date.now() + 15_000 }); return value })
+			.then(value => rememberBilling(projectId, value))
 			.finally(() => { pendingBillingRequests.delete(projectId) })
 		pendingBillingRequests.set(projectId, result)
 		return result
 	},
 	getProjectServicePrices: (projectId: string, salesOrganization: string) => request<{ prices: ProjectServicePrice[] }>(`/api/projects/service-prices?projectId=${encodeURIComponent(projectId)}&salesOrganization=${encodeURIComponent(salesOrganization)}`),
 	updateProjectServicePrice: (payload: { projectId: string; material: string; rate: string; currency: string; unit: string; validityStartDate: string; validityEndDate: string }) => request<{ status: 'success'; action: 'updated' | 'created'; conditionRecord: string }>(`/api/projects/service-prices`, { method: 'PATCH', body: JSON.stringify(payload) }),
-	getRecentProjects: (summary = false) => request<{ projects: ProjectListItem[] }>(summary ? '/api/projects/recent?summary=true' : '/api/projects/recent'),
+	getRecentProjects: (summary = false, signal?: AbortSignal) => request<{ projects: ProjectListItem[] }>(summary ? '/api/projects/recent?summary=true' : '/api/projects/recent', { signal }),
 	getApprovals: () => request<{ inProgress: ApprovalInboxItem[]; approved: ApprovalInboxItem[] }>('/api/approvals', { headers: currentUserHeaders() }),
 	getApproval: (projectId: string) => request<{ workspace: ProjectWorkspaceResponse; approval: ApprovalWorkflow }>(`/api/approvals/${encodeURIComponent(projectId)}`, { headers: currentUserHeaders() }),
 	actOnApproval: (projectId: string, action: 'approve' | 'reject', comment = '') => request<ApprovalWorkflow>(`/api/approvals/${encodeURIComponent(projectId)}`, { method: 'POST', headers: currentUserHeaders(), body: JSON.stringify({ action, comment }) }),
-	getWorkPackageDemandDetails: (workPackage: { projectId: string; id: string; name: string; type?: string }) => {
+	getWorkPackageDemandDetails: (workPackage: { projectId: string; id: string; name: string; type?: string }, signal?: AbortSignal) => {
 		const query = new URLSearchParams({ projectId: workPackage.projectId, workPackageId: workPackage.id, workPackageName: workPackage.name, workPackageType: workPackage.type || '' })
-		return request<WorkPackageDemandDetailsResponse>(`/api/work-packages/details?${query.toString()}`)
+		return request<WorkPackageDemandDetailsResponse>(`/api/work-packages/details?${query.toString()}`, { signal, priority: signal ? 'low' : 'auto' })
 	},
 	updateProjectStage: (projectId: string, projectStage: 'P002') =>
 		request<{ status: 'success'; message: string; projectStage: string }>(`/api/projects/${encodeURIComponent(projectId)}/stage`, {
@@ -607,4 +643,46 @@ export const projectService = {
 			method: 'DELETE',
 			body: JSON.stringify({ type, keys }),
 		}),
+}
+
+// Share two slots across simultaneous summary, billing and import jobs in this tab.
+let active = 0
+const waiting: Array<() => void> = []
+async function inSlot<R>(read: () => Promise<R>, signal?: AbortSignal) {
+  if (active < 2) active++
+  else await new Promise<void>(resolve => waiting.push(resolve))
+  try {
+    signal?.throwIfAborted()
+    return await read()
+  } finally {
+    const resume = waiting.shift()
+    if (resume) resume()
+    else active--
+  }
+}
+
+// Keep input order even when the SAP responses arrive out of order.
+export async function limitedMap<T, R>(
+  items: readonly T[],
+  read: (item: T, index: number) => Promise<R>,
+  signal?: AbortSignal,
+): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let next = 0
+  let failed = false
+  async function worker() {
+    while (!failed && next < items.length) {
+      signal?.throwIfAborted()
+      const index = next++
+      try {
+        results[index] = await inSlot(() => read(items[index], index), signal)
+      } catch (error) {
+        failed = true
+        throw error
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(2, items.length) }, worker))
+  signal?.throwIfAborted()
+  return results
 }
