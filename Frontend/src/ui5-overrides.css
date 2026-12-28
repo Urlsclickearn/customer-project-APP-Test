@@ -301,9 +301,7 @@
   font-size: 11px;
 }
 
-.recent-projects-card .project-filter-control input {
-  height: 28px;
-}
+.recent-projects-card .project-filter-control input, .recent-projects-card .project-filter-control select { height: 28px; box-sizing: border-box; }
 
 .recent-projects-card .value-help-button {
   height: 22px;

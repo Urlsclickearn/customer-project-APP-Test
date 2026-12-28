@@ -1,7 +1,7 @@
 import { sapProjectIntegration } from '../integrations/sapProjectIntegration.js'
 import {
 	invalidateOverview,
-	indexWorkItems,
+	readWorkItemCatalog,
 	createWorkPackage,
 	createWorkPackagesBatch,
 	deleteWorkPackage,
@@ -12,6 +12,7 @@ import {
 	createDemand,
 	createDemandsBatch,
 	getDemandCostRate,
+	confirmedRateMiss,
 	saveDemandCostRate,
 	getDemandRevenueRates,
 	saveDemandRevenueRate,
@@ -36,6 +37,8 @@ import {
 	getDemandOptions,
 	getWorkforceDirectory,
 	getProjectWorkspace,
+	getWorkspaceContext,
+	catalogGeneration,
 	getRecentProjects,
 	getWorkPackageDemandDetails,
 	updateProjectStage,
@@ -104,7 +107,9 @@ function readJsonBody(request) {
 		request.on('end', () => {
 			if (rejected) return
 			try {
-				resolve(JSON.parse(Buffer.concat(chunks, bytesRead).toString('utf8') || '{}'))
+				const value = JSON.parse(Buffer.concat(chunks, bytesRead).toString('utf8') || '{}')
+				request.writeProject = value?.projectId || value?.original?.projectId || value?.project?.id
+				resolve(value)
 			} catch {
 				reject(new Error('invalid-json'))
 			}
@@ -241,10 +246,15 @@ function shareDetails(key, load) {
 	return pendingDetails.get(key)
 }
 
-export function invalidatePendingDetails() {
-	pendingDetails.clear()
+export function invalidatePendingDetails(projectId, projectOnly = false) {
+	if (projectId === undefined) pendingDetails.clear()
+	else if (projectId) for (const key of pendingDetails.keys()) {
+		const args = JSON.parse(key)
+		const id = Array.isArray(args) ? (args[0] === 'budget' && typeof args[1] === 'string' ? args[1] : args[0]) : args.projectId
+		if (String(id).toUpperCase() === projectId.toUpperCase()) pendingDetails.delete(key)
+	}
 	invalidateInboxReads()
-	invalidateOverview()
+	invalidateOverview(projectId, projectOnly)
 }
 
 // One shared catalog per group. Preserve the single-package response and row order.
@@ -260,11 +270,13 @@ export async function readBudgetGroup(request, response, send) {
 			typeof p.type === 'string' && p.type.length <= 40)) {
 		return send(response, 400, { message: 'Expected 1–10 work packages.' })
 	}
-	const key = JSON.stringify(['budget', projectId, packages.map(p => [p.id, p.name, p.type])])
+	const key = JSON.stringify(['budget', projectId, catalogGeneration, packages.map(p => [p.id, p.name, p.type])])
 	try {
 		const rows = await shareDetails(key, async () => {
-			const catalog = indexWorkItems(await sapProjectIntegration.getWorkPackageWorkItems())
-			const grouped = await sapProjectIntegration.getBudgetRows(packages)
+			const [catalog, grouped] = await Promise.all([
+				readWorkItemCatalog(),
+				sapProjectIntegration.getBudgetRows(packages),
+			])
 			const result = []
 			for (const p of packages) {
 				const details = { projectId, workPackageId: p.id, workPackageName: p.name, workPackageType: p.type }
@@ -283,10 +295,15 @@ export async function getProjectWorkspaceDetails(requestUrl, response, send) {
 		const projectId = requestUrl.searchParams.get('projectId') || ''
 		if (!projectId.trim()) return send(response, 400, { message: 'Project ID is required.' })
 		const id = projectId.trim()
-		const read = key => shareDetails(JSON.stringify([key]), () => getProjectWorkspace(key))
-		const workspace = await read(id).catch(error => {
-			if (error?.code !== 'project-not-found' || !/[a-z]/.test(id)) throw error
-			return read(id.toUpperCase())
+		const fresh = requestUrl.searchParams.get('refresh') === 'true'
+		const context = requestUrl.searchParams.get('context')
+		const core = context === 'core'
+		const read = key => shareDetails(JSON.stringify([key, fresh, core ? 'core' : context === '1']), () =>
+			core || context === '1' ? getWorkspaceContext(key, !fresh, core) : getProjectWorkspace(key, !fresh))
+		const upperId = id.toUpperCase()
+		const workspace = await read(upperId).catch(error => {
+			if (id === upperId || (error?.code !== 'project-not-found' && ![400, 404].includes(error?.status))) throw error
+			return read(id)
 		})
 		return send(response, 200, workspace)
 	} catch (error) {
@@ -314,10 +331,12 @@ export async function getWorkPackageDetails(requestUrl, response, send) {
 			return send(response, 400, { message: 'Project ID, Work Package ID, and Work Package Name are required.' })
 		}
 		const details = { projectId, workPackageId, workPackageName, workPackageType }
-		return send(response, 200, await shareDetails(JSON.stringify(details), async () => {
+		const verify = requestUrl.searchParams.get('refresh') === 'true'
+		const read = async () => {
 			const grouped = await sapProjectIntegration.getBudgetRows([{ id: workPackageId, type: workPackageType }])
 			return getWorkPackageDemandDetails(details, undefined, grouped)
-		}))
+		}
+		return send(response, 200, await (verify ? read() : shareDetails(JSON.stringify({ ...details, catalogGeneration }), read)))
 	} catch (error) {
 		logDetailedError('Work package demand fetch failed', error)
 		return send(response, 502, { message: error?.message || 'Unable to load work package data from SAP.' })
@@ -591,6 +610,11 @@ export async function getWorkPackageDemandCostRate(request, response, send, save
 			return send(response, 400, { message: 'Work package, role, and delivery organization are required.' })
 		}
 		const rate = await (save ? saveDemandCostRate(payload) : getDemandCostRate(payload))
+		if (!save && payload.includeStandardCost && confirmedRateMiss(rate)) response.setHeader('X-CPM-Rate-Miss', 'cost')
+		// A failed optional read falls back to the project rate. Never cache that fallback.
+		if (!save && payload.includeStandardCost && !Object.hasOwn(rate ?? {}, 'standardRate')) {
+			response.setHeader('Cache-Control', 'no-store')
+		}
 		return send(response, 200, {
 			...normalizeDemandCostRate(rate),
 			...(payload.includeStandardCost && !save && { standardCost: normalizeDemandCostRate(rate?.standardRate) }),
@@ -606,6 +630,7 @@ export async function recalculateWorkPackageDemandRevenue(request, response, sen
 		const payload = await readJsonBody(request)
 		if (!payload?.projectId || !Array.isArray(payload?.rows)) return send(response, 400, { message: 'Project ID and demand rows are required.' })
 		const rates = await getDemandRevenueRates(payload)
+		if (payload.onlyTable507 === true && confirmedRateMiss(rates)) response.setHeader('X-CPM-Rate-Miss', 'revenue')
 		return send(response, 200, { rates })
 	} catch (error) {
 		logDetailedError('Demand revenue recalculation failed', error)

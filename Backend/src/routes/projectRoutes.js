@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { promisify } from 'node:util'
 import { gzip } from 'node:zlib'
 import { handleProjectAttachments } from '../controllers/projectAttachmentController.js'
@@ -59,8 +60,49 @@ function acceptsGzip(request) {
 	})
 }
 
-// Share bytes only for the identical in-flight read result and encoding.
-// Promise completion removes the reference, so later reads never use a stale response.
+// Only an identical snapshot object can reuse encoded bytes. Never retain its object graph.
+let wireIndex = new WeakMap()
+const wireEntries = new Set()
+let wireBytes = 0
+const wireLimit = 6 * 1024 * 1024
+import { claimBackground } from '../services/projectService.js'
+import { catalogWriter, invalidateWorkItems, isPartialRead } from '../services/projectService.js'
+const reusable = new Set(['workspace', 'master-data', 'recent', 'demand-options', 'workforce'].map(name => '/api/projects/' + name))
+
+function clearReads(projectId, projectOnly = false) {
+	invalidatePendingDetails(projectId, projectOnly)
+	if (projectId !== undefined) return // wire cache is keyed by payload identity
+	wireIndex = new WeakMap()
+	wireEntries.clear()
+	wireBytes = 0
+}
+
+function wireBody(payload) {
+	let entry = wireIndex.get(payload)
+	if (wireEntries.delete(entry)) {
+		wireEntries.add(entry)
+		return entry
+	}
+	const bytes = Buffer.from(JSON.stringify(payload))
+	entry = { bytes }
+	if (bytes.length <= wireLimit) {
+		wireIndex.set(payload, entry)
+		wireEntries.add(entry)
+		wireBytes += bytes.length
+		trimWire()
+	}
+	return entry
+}
+
+function trimWire() {
+	while (wireEntries.size > 48 || wireBytes > wireLimit) {
+		const oldest = wireEntries.values().next().value
+		wireBytes -= oldest.bytes.length + (oldest.gzip?.length || 0)
+		wireEntries.delete(oldest)
+		oldest.bytes = oldest.gzip = undefined
+	}
+}
+
 const encodingJobs = new WeakMap()
 const sharedReadPaths = new Set(['/api/projects/workspace', '/api/projects/billing', '/api/work-packages/details'])
 const encodingWaiters = []
@@ -70,16 +112,16 @@ export function responseMetrics() {
 	return { encodingCount, waitingForEncoding: encodingWaiters.length }
 }
 
-async function encodeRead(payload, gzipAccepted) {
+async function encodeRead(payload, gzipAccepted, reuse) {
 	// Keep small responses, errors and writes out of the heavy workspace queue.
 	if (!gzipAccepted || !(payload?.workPackages?.length || payload?.projects?.length || payload?.rows?.length || payload?.contracts?.length)) {
-		return encodeBody(payload, gzipAccepted)
+		return encodeBody(payload, gzipAccepted, reuse)
 	}
 	// Wait before allocating a JSON buffer and starting zlib for a different result.
 	if (encodingCount >= 6) await new Promise(resolve => encodingWaiters.push(resolve))
 	else encodingCount++
 	try {
-		return await encodeBody(payload, gzipAccepted)
+		return await encodeBody(payload, gzipAccepted, reuse)
 	} finally {
 		const next = encodingWaiters.shift()
 		if (next) next()
@@ -87,23 +129,33 @@ async function encodeRead(payload, gzipAccepted) {
 	}
 }
 
-async function encodeBody(payload, gzipAccepted) {
-	const body = Buffer.from(JSON.stringify(payload) ?? '')
+async function encodeBody(payload, gzipAccepted, reuse) {
+	const entry = reuse && wireBody(payload)
+	const body = entry ? entry.bytes : Buffer.from(JSON.stringify(payload) ?? '')
 	if (gzipAccepted && body.length >= 1024) {
-		try { return { bytes: await gzipAsync(body), compressed: true } }
+		try {
+			if (entry?.gzip) return { bytes: entry.gzip, compressed: true }
+			const bytes = await gzipAsync(body)
+			if (wireEntries.has(entry)) {
+				entry.gzip = bytes
+				wireBytes += bytes.length
+				trimWire()
+			}
+			return { bytes, compressed: true }
+		}
 		catch { /* Send the original bytes if compression fails. */ }
 	}
 	return { bytes: body, compressed: false }
 }
 
-function sharedEncoding(payload, gzipAccepted) {
+function sharedEncoding(payload, gzipAccepted, reuse) {
 	let jobs = encodingJobs.get(payload)
 	if (!jobs) {
 		jobs = new Map()
 		encodingJobs.set(payload, jobs)
 	}
 	if (!jobs.has(gzipAccepted)) {
-		const job = encodeRead(payload, gzipAccepted).finally(() => jobs.delete(gzipAccepted))
+		const job = encodeRead(payload, gzipAccepted, reuse).finally(() => jobs.delete(gzipAccepted))
 		jobs.set(gzipAccepted, job)
 	}
 	return jobs.get(gzipAccepted)
@@ -111,7 +163,13 @@ function sharedEncoding(payload, gzipAccepted) {
 
 async function send(response, status, payload) {
 	const request = response._apiRequest
-	if (request && !request.budgetRead && !['GET', 'HEAD', 'OPTIONS'].includes(request.method)) invalidatePendingDetails()
+	if (request && !request.rateLookup && !request.budgetRead && !['GET', 'HEAD', 'OPTIONS'].includes(request.method)) {
+		const pathId = /^\/api\/(?:projects|work-packages|approvals)\/([^/?]+)/.exec(request.url)?.[1]
+		const candidate = request.writeProject || payload?.projectId || (['attachments', 'batch', 'work-items'].includes(pathId) ? '' : pathId)
+		const id = typeof candidate === 'string' && /^[a-z0-9_.-]{1,80}$/i.test(candidate) ? candidate.toUpperCase() : undefined
+		if (id) response.setHeader('x-written-project', id)
+		clearReads(id)
+	}
 	if (response.destroyed || response.writableEnded) return
 	const bodyTooLarge = request?.bodyErrorStatus === 413
 	const actualStatus = bodyTooLarge ? 413 : status
@@ -122,12 +180,17 @@ async function send(response, status, payload) {
 		'Access-Control-Allow-Methods': 'GET,POST,PATCH,DELETE,OPTIONS',
 		'Vary': 'Accept-Encoding',
 	}
+	if (isPartialRead(payload)) headers['Cache-Control'] = 'no-store'
+	const reuse = request?.method === 'GET' && reusable.has(request.url.split('?')[0])
 	const share = actualStatus === 200 && payload && typeof payload === 'object' &&
-		(request?.budgetRead || (request?.method === 'GET' && sharedReadPaths.has(request.url.split('?')[0])))
+		(reuse || request?.budgetRead || (request?.method === 'GET' && sharedReadPaths.has(request.url.split('?')[0])))
 	const value = bodyTooLarge ? { message: 'JSON request body exceeds the configured limit.' } : payload
 	const { bytes, compressed } = actualStatus === 204 ? { bytes: Buffer.alloc(0), compressed: false }
-		: await (share ? sharedEncoding(value, acceptsGzip(request)) : encodeRead(value, acceptsGzip(request)))
+		: await (share ? sharedEncoding(value, acceptsGzip(request), reuse) : encodeRead(value, acceptsGzip(request)))
 	if (response.destroyed || response.writableEnded) return
+	if (status === 200 && ['/api/projects/recent', '/api/projects/workspace'].includes(request?.url.split('?')[0]) && !headers['Cache-Control']) {
+		headers.ETag = 'W/"' + createHash('sha256').update(bytes).digest('hex') + '"'
+	}
 	if (compressed) headers['Content-Encoding'] = 'gzip'
 	response.writeHead(actualStatus, { ...headers, 'Content-Length': bytes.length })
 	response.end(bytes)
@@ -136,7 +199,41 @@ async function send(response, status, payload) {
 let pendingBodyBytes = 0
 const bodyBudget = 32 * 1024 * 1024
 
+// The single frontend proxy stamps all reads with the last successful mutation.
+let lastWrite = 0, catalogStamp = 0
+const seen = new Map()
 export async function routeRequest(request, response) {
+	const url = new URL(request.url, 'http://localhost')
+	const changed = Number(request.headers['x-work-items-ts'])
+	if (changed > catalogStamp && changed <= Date.now() + 5000) {
+		catalogStamp = changed
+		invalidateWorkItems()
+	}
+	const id = (url.searchParams.get('projectId') || request.headers['x-read-project'] || '').trim().toUpperCase()
+	// The proxy sends both generations. A project's first read on this
+	// instance must not evict an already-current list for the same generation.
+	const globalStamp = Number(request.headers['x-project-write-time'])
+	if (request.headers['x-min-fresh-ts'] && globalStamp > lastWrite && globalStamp <= Date.now() + 5000) {
+		lastWrite = globalStamp
+		clearReads(null)
+	}
+	const stamp = Number(request.headers['x-min-fresh-ts'] ?? request.headers['x-project-write-time'])
+	if (!request.headers['x-min-fresh-ts'] && stamp > lastWrite && stamp <= Date.now() + 5000) {
+		clearReads()
+		lastWrite = stamp
+	}
+	if (stamp > 0 && stamp <= Date.now() + 5000) {
+		if (id && id.length <= 80) {
+			if (stamp > (seen.get(id) || 0)) {
+				clearReads(id, globalStamp >= stamp && globalStamp <= lastWrite)
+				if (seen.size >= 2048) seen.delete(seen.keys().next().value)
+				seen.set(id, stamp)
+			}
+		} else if (stamp > lastWrite) {
+			lastWrite = stamp
+			clearReads(null)
+		}
+	}
 	response._apiRequest = request
 	if (!['POST', 'PATCH', 'PUT', 'DELETE'].includes(request.method) ||
 		request.url.split('?')[0] === '/api/projects/attachments') return dispatch(request, response)
@@ -149,7 +246,12 @@ export async function routeRequest(request, response) {
 		return send(response, 503, { message: 'Server busy. Request was not submitted.' })
 	}
 	pendingBodyBytes += reserved
-	try { return await dispatch(request, response) }
+	try {
+		if (request.method === 'POST' && ['/api/demands/cost-rate', '/api/demands/revenue-rates', '/api/work-packages/budget-read'].includes(url.pathname)) {
+			return await dispatch(request, response)
+		}
+		return await catalogWriter.run(response, dispatch, request, response)
+	}
 	finally { pendingBodyBytes -= reserved }
 }
 
@@ -188,6 +290,15 @@ async function dispatch(request, response) {
 		return getProjectWorkforce(requestUrl, response, send)
 	}
 
+	if (request.method === 'GET' && request.headers['x-cpm-background'] === '1' &&
+		(pathname === '/api/projects/workspace' || pathname === '/api/projects/recent')) {
+		const release = claimBackground()
+		if (!release) return send(response, 204)
+		try {
+			return await (pathname.endsWith('/recent') ? getRecentProjectList(requestUrl, response, send)
+				: getProjectWorkspaceDetails(requestUrl, response, send))
+		} finally { release() }
+	}
 	if (request.method === 'GET' && pathname === '/api/projects/workspace') {
 		return getProjectWorkspaceDetails(requestUrl, response, send)
 	}
@@ -268,6 +379,7 @@ async function dispatch(request, response) {
 	}
 
 	if ((request.method === 'POST' || request.method === 'PATCH') && pathname === '/api/demands/cost-rate') {
+		request.rateLookup = request.method === 'POST'
 		return getWorkPackageDemandCostRate(request, response, send, request.method === 'PATCH')
 	}
 
@@ -276,6 +388,7 @@ async function dispatch(request, response) {
 	}
 
 	if (request.method === 'POST' && pathname === '/api/demands/revenue-rates') {
+		request.rateLookup = true
 		return recalculateWorkPackageDemandRevenue(request, response, send)
 	}
 

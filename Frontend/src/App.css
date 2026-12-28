@@ -1,5 +1,5 @@
 /* Application-wide modal layer: popups must cover the navigation and shell. */
-.dialog-backdrop,.workforce-modal-backdrop,.work-package-modal-backdrop,.project-type-backdrop{z-index:11000!important}
+.dialog-backdrop,.workforce-modal-backdrop,.work-package-modal-backdrop,.project-type-backdrop,.column-modal-backdrop{z-index:11000!important}
 .dialog-backdrop:not(.save-confirmation-backdrop){background:rgba(20,32,48,.24);backdrop-filter:none;}
 .dialog:not(.leave-page-dialog):not(.save-confirmation-dialog){box-sizing:border-box;width:min(460px,calc(100vw - 32px));padding:18px 20px 14px;border:1px solid #cbd7e5;border-radius:10px;background:#fff;box-shadow:0 14px 34px #10254a25;}
 .dialog:not(.leave-page-dialog):not(.save-confirmation-dialog) h2{margin:0 0 8px;color:#1e3155;font-size:15px;font-weight:650;line-height:1.35;letter-spacing:-.01em;}

@@ -12,8 +12,11 @@ import './ui5-overrides.css'
 import './ProjectTypeModal.css'
 
 const CustomerProjectCreation = lazy(() => import('./pages/CustomerProjectCreation').then(module => ({ default: module.CustomerProjectCreation })))
-const ProjectWorkspace = lazy(() => import('./pages/ProjectWorkspace').then(module => ({ default: module.ProjectWorkspace })))
-const WorkPackageDetail = lazy(() => import('./pages/WorkPackageDetail').then(module => ({ default: module.WorkPackageDetail })))
+const loadWorkspace = () => import('./pages/ProjectWorkspace').then(module => ({ default: module.ProjectWorkspace }))
+const loadDetail = () => import('./pages/WorkPackageDetail').then(module => ({ default: module.WorkPackageDetail }))
+const LazyWorkspace = lazy(loadWorkspace)
+const LazyDetail = lazy(loadDetail)
+const loadTools = () => Promise.all([loadWorkspace(), loadDetail()])
 const ApprovalInbox = lazy(() => import('./pages/ApprovalInbox').then(module => ({ default: module.ApprovalInbox })))
 
 const APP_TABS: { key: 'project-information' | 'create-project'; label: string }[] = [
@@ -39,8 +42,26 @@ export default function App() {
     return state?.customerProjectApp ? state : null
   })
   const [page, setPage] = useState<PageKey>(initialHistoryState?.page || 'overview')
+  const [tools, setTools] = useState<Awaited<ReturnType<typeof loadTools>>>()
+  useEffect(() => {
+    if (page !== 'overview' || tools) return
+    let cancelled = false
+    const preload = () => {
+      if (cancelled) return
+      void loadTools().then(modules => {
+        if (!cancelled) setTools(modules)
+      }).catch(() => { /* Navigation can still use the normal lazy imports. */ })
+    }
+    if (typeof window.requestIdleCallback === 'function') {
+      const idle = window.requestIdleCallback(preload, { timeout: 400 })
+      return () => { cancelled = true; window.cancelIdleCallback(idle) }
+    }
+    const timer = window.setTimeout(preload, 150)
+    return () => { cancelled = true; window.clearTimeout(timer) }
+  }, [page, tools])
   const [dialog, setDialog] = useState<DialogState | null>(null)
   const [selectedWorkPackage, setSelectedWorkPackage] = useState<SelectedWorkPackage | null>(initialHistoryState?.selectedWorkPackage || null)
+  const [openingHeader, setOpeningHeader] = useState<{ id: string; name: string } | null>(null)
   const [workspace, setWorkspace] = useState<ProjectWorkspaceResponse | null>(null)
   const [workspaceProjectId, setWorkspaceProjectId] = useState(initialHistoryState?.workspaceProjectId || '')
   const [workspaceTab, setWorkspaceTab] = useState(initialHistoryState?.workspaceTab || 'Project Information')
@@ -206,16 +227,19 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState)
   }, [approvalProject, billingDirty, confirmBillingLeave, page, selectedWorkPackage, workspaceDirty, workspaceProjectId, workspaceTab])
   const content = useMemo(() => {
-    if (page === 'overview') return <ProjectOverview onCreate={() => setProjectTypeOpen(true)} onCreateInternal={() => setProjectTypeOpen(true)} onOpenWorkspace={projectId => { setWorkspace(null); navigate('workspace', null, { approvalProject: false, workspaceProjectId: projectId, workspaceTab: 'Project Information' }) }} />
+    // A first React.lazy render can suspend even after the browser cached the JS.
+    const ProjectWorkspace = tools?.[0].default ?? LazyWorkspace
+    const WorkPackageDetail = tools?.[1].default ?? LazyDetail
+    if (page === 'overview') return <ProjectOverview onCreate={() => setProjectTypeOpen(true)} onCreateInternal={() => setProjectTypeOpen(true)} onOpenWorkspace={(projectId, name) => { setOpeningHeader({ id: projectId, name }); setWorkspace(previous => previous?.project.id === projectId ? previous : null); navigate('workspace', null, { approvalProject: false, workspaceProjectId: projectId, workspaceTab: 'Project Information' }) }} />
     if (page === 'approvals') return <ApprovalInbox onOpen={projectId => { setWorkspace(null); navigate('workspace', null, { approvalProject: true, workspaceProjectId: projectId, workspaceTab: 'Project Information' }) }} />
     if (page === 'create-customer') return <CustomerProjectCreation kind="customer" onMessage={setDialog} onCancel={() => navigate('overview')} onCreated={(id, workItemWarning) => setDialog({ type: workItemWarning ? 'warning' : 'success', title: 'Project created', message: workItemWarning ? `Created project ID: ${id}. ${workItemWarning}` : `Created project ID: ${id}`, confirmLabel: 'OK', copyText: id, onConfirm: () => navigate('workspace', null, { approvalProject: false, workspaceProjectId: id, workspaceTab: 'Project Information' }) })} />
     if (page === 'create-internal') return <CustomerProjectCreation kind="internal" onMessage={setDialog} onCancel={() => navigate('overview')} onCreated={(id, workItemWarning) => setDialog({ type: workItemWarning ? 'warning' : 'success', title: 'Project created', message: workItemWarning ? `Created project ID: ${id}. ${workItemWarning}` : `Created project ID: ${id}`, confirmLabel: 'OK', copyText: id, onConfirm: () => navigate('workspace', null, { approvalProject: false, workspaceProjectId: id, workspaceTab: 'Project Information' }) })} />
     if (page === 'workspace' || page === 'work-package') return <>
-      <div style={{ display: page === 'workspace' ? 'contents' : 'none' }}><ProjectWorkspace workspace={workspace} initialProjectId={workspaceProjectId} initialTab={workspaceTab} approvalMode={approvalProject} onApprovalBack={() => navigate('approvals')} onTabChange={changeWorkspaceTab} onWorkspaceChange={setWorkspace} onOpenWorkPackage={workPackage => navigate('work-package', workPackage)} onMessage={setDialog} onDirtyChange={setWorkspaceDirty} onBillingDirtyChange={setBillingDirty} /></div>
+      <div style={{ display: page === 'workspace' ? 'contents' : 'none' }}><ProjectWorkspace openingHeader={!approvalProject && openingHeader?.id === workspaceProjectId ? openingHeader : null} workspace={workspace} initialProjectId={workspaceProjectId} initialTab={workspaceTab} approvalMode={approvalProject} onApprovalBack={() => navigate('approvals')} onTabChange={changeWorkspaceTab} onWorkspaceChange={setWorkspace} onOpenWorkPackage={workPackage => navigate('work-package', workPackage)} onMessage={setDialog} onDirtyChange={setWorkspaceDirty} onBillingDirtyChange={setBillingDirty} /></div>
       <div style={{ display: page === 'work-package' ? 'contents' : 'none' }}><WorkPackageDetail selectedWorkPackage={selectedWorkPackage} onBack={goBack} onMessage={setDialog} editingMode={workspaceDirty} assignedWorkItemsDraft={selectedWorkPackage ? workPackageWorkItemsDrafts[selectedWorkPackage.id] : undefined} /></div>
     </>
     return <WorkPackageDetail selectedWorkPackage={selectedWorkPackage} onBack={goBack} onMessage={setDialog} editingMode={workspaceDirty} assignedWorkItemsDraft={selectedWorkPackage ? workPackageWorkItemsDrafts[selectedWorkPackage.id] : undefined} />
-  }, [approvalProject, goBack, navigate, page, selectedWorkPackage, workspace, workspaceDirty, workspaceTab, workPackageWorkItemsDrafts])
+  }, [approvalProject, goBack, navigate, page, selectedWorkPackage, workspace, workspaceDirty, workspaceTab, workPackageWorkItemsDrafts, tools])
 
   useEffect(() => {
     const onWorkPackageWorkItemsDraftChanged = (event: Event) => {

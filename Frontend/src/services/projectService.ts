@@ -419,17 +419,11 @@ let pendingTerms: Promise<TermOptions> | undefined
 let groupUnsupported = false
 let freshMasterDataRequest: Promise<ProjectMasterData> | undefined
 
-const pendingBillingRequests = new Map<string, Promise<ProjectBillingResponse>>()
-const billingResponseCache = new Map<string, { expiresAt: number; value: ProjectBillingResponse }>()
-
-function rememberBilling(projectId: string, value: ProjectBillingResponse) {
-	billingResponseCache.delete(projectId)
-	if (billingResponseCache.size >= 16) {
-		const oldest = billingResponseCache.keys().next().value
-		if (oldest !== undefined) billingResponseCache.delete(oldest)
-	}
-	billingResponseCache.set(projectId, { value, expiresAt: Date.now() + 15_000 })
-	return value
+// Both views validate exactly the same project snapshot. The SBU directory
+// has its own cache key and never has to be downloaded for a detail click.
+function workspaceCore(projectId: string, signal: AbortSignal) {
+	return request<ProjectWorkspaceResponse & { masterData: ProjectMasterData }>(
+		`/api/projects/workspace?projectId=${encodeURIComponent(projectId)}&context=core`, { signal, priority: 'high' })
 }
 
 export const projectService = {
@@ -480,30 +474,29 @@ export const projectService = {
 		includeSbu ? '/api/projects/workforce?includeSbu=true' : '/api/projects/workforce',
 		{ signal },
 	),
-	getWorkspace: (projectId: string, signal?: AbortSignal) => request<ProjectWorkspaceResponse>(`/api/projects/workspace?projectId=${encodeURIComponent(projectId)}`, { signal, priority: 'high' }),
-	getBilling: (projectId: string, sharePending = false) => {
-		const url = `/api/projects/billing?projectId=${encodeURIComponent(projectId)}`
-		if (!sharePending) return request<ProjectBillingResponse>(url)
-			.then(value => rememberBilling(projectId, value))
-		const cached = billingResponseCache.get(projectId)
-		if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.value)
-		const pending = pendingBillingRequests.get(projectId)
-		if (pending) return pending
-		const result = request<ProjectBillingResponse>(`/api/projects/billing?projectId=${encodeURIComponent(projectId)}`)
-			.then(value => rememberBilling(projectId, value))
-			.finally(() => { pendingBillingRequests.delete(projectId) })
-		pendingBillingRequests.set(projectId, result)
-		return result
+	getWorkspaceContext: async (projectId: string, signal: AbortSignal) => {
+		const [core, directory] = await Promise.all([
+			workspaceCore(projectId, signal),
+			request<WorkforceResponse>('/api/projects/workforce?includeSbu=true', { signal }),
+		])
+		return { ...core, workforce: directory.workforce }
 	},
+	getDetailWorkspace: async (projectId: string, signal: AbortSignal) => {
+		const { masterData: _directory, ...workspace } = await workspaceCore(projectId, signal)
+		return workspace
+	},
+	getWorkspace: (projectId: string, signal?: AbortSignal) => request<ProjectWorkspaceResponse>(`/api/projects/workspace?projectId=${encodeURIComponent(projectId)}${signal ? '' : '&refresh=true'}`, { signal, priority: 'high' }),
+	getBilling: (projectId: string, _sharePending = false) => request<ProjectBillingResponse>(`/api/projects/billing?projectId=${encodeURIComponent(projectId)}`),
 	getProjectServicePrices: (projectId: string, salesOrganization: string) => request<{ prices: ProjectServicePrice[] }>(`/api/projects/service-prices?projectId=${encodeURIComponent(projectId)}&salesOrganization=${encodeURIComponent(salesOrganization)}`),
 	updateProjectServicePrice: (payload: { projectId: string; material: string; rate: string; currency: string; unit: string; validityStartDate: string; validityEndDate: string }) => request<{ status: 'success'; action: 'updated' | 'created'; conditionRecord: string }>(`/api/projects/service-prices`, { method: 'PATCH', body: JSON.stringify(payload) }),
-	getRecentProjects: (summary = false, signal?: AbortSignal) => request<{ projects: ProjectListItem[] }>(summary ? '/api/projects/recent?summary=true' : '/api/projects/recent', { signal }),
+	getRecentProjects: (summary = false, signal?: AbortSignal) => request<{ projects: ProjectListItem[]; complete?: boolean }>(summary ? '/api/projects/recent?summary=true' : '/api/projects/recent', summary ? { signal, headers: { 'X-CPM-Prefer-Full': '1' } } : { signal }),
 	getApprovals: () => request<{ inProgress: ApprovalInboxItem[]; approved: ApprovalInboxItem[] }>('/api/approvals', { headers: currentUserHeaders() }),
 	getApproval: (projectId: string) => request<{ workspace: ProjectWorkspaceResponse; approval: ApprovalWorkflow }>(`/api/approvals/${encodeURIComponent(projectId)}`, { headers: currentUserHeaders() }),
 	actOnApproval: (projectId: string, action: 'approve' | 'reject', comment = '') => request<ApprovalWorkflow>(`/api/approvals/${encodeURIComponent(projectId)}`, { method: 'POST', headers: currentUserHeaders(), body: JSON.stringify({ action, comment }) }),
-	getWorkPackageDemandDetails: (workPackage: { projectId: string; id: string; name: string; type?: string }, signal?: AbortSignal) => {
+	getWorkPackageDemandDetails: (workPackage: { projectId: string; id: string; name: string; type?: string }, signal?: AbortSignal, view = false, verify = false) => {
 		const query = new URLSearchParams({ projectId: workPackage.projectId, workPackageId: workPackage.id, workPackageName: workPackage.name, workPackageType: workPackage.type || '' })
-		return request<WorkPackageDemandDetailsResponse>(`/api/work-packages/details?${query.toString()}`, { signal, priority: signal ? 'low' : 'auto' })
+		if (verify) query.set('refresh', 'true')
+		return request<WorkPackageDemandDetailsResponse>(`/api/work-packages/details?${query.toString()}`, { signal, cache: view ? 'default' : 'no-store', priority: signal ? 'low' : 'auto' })
 	},
 	updateProjectStage: (projectId: string, projectStage: 'P002') =>
 		request<{ status: 'success'; message: string; projectStage: string }>(`/api/projects/${encodeURIComponent(projectId)}/stage`, {
@@ -624,7 +617,7 @@ export const projectService = {
 			method: 'POST',
 			body: JSON.stringify(payload),
 		}),
-	saveDemandRevenueRate: (payload: { material: string; deliveryServiceOrg: string; customer: string; workPackage: string; workPackageStartDate?: string; workPackageEndDate?: string; rate: string; currency: string; unit?: string; perUnit?: boolean }) =>
+	saveDemandRevenueRate: (payload: { projectId?: string; material: string; deliveryServiceOrg: string; customer: string; workPackage: string; workPackageStartDate?: string; workPackageEndDate?: string; rate: string; currency: string; unit?: string; perUnit?: boolean }) =>
 		request<{ action: 'created' | 'updated' | 'unchanged'; conditionRecord: string }>('/api/demands/revenue-rates', {
 			method: 'PATCH',
 			body: JSON.stringify(payload),
@@ -646,6 +639,31 @@ export const projectService = {
 }
 
 // Share two slots across simultaneous summary, billing and import jobs in this tab.
+// Let the visible detail finish before scheduling the next background budget group.
+let detailLoads = 0
+const budgetWaiters = new Set<() => void>()
+export function prioritizeDetails() {
+  detailLoads++
+  let done = false
+  return () => {
+    if (done) return
+    done = true
+    if (--detailLoads === 0) for (const resume of budgetWaiters) resume()
+  }
+}
+function waitForDetail(signal?: AbortSignal) {
+  if (!detailLoads || signal?.aborted) return
+  return new Promise<void>(resolve => {
+    const resume = () => {
+      budgetWaiters.delete(resume)
+      signal?.removeEventListener('abort', resume)
+      resolve()
+    }
+    budgetWaiters.add(resume)
+    signal?.addEventListener('abort', resume, { once: true })
+  })
+}
+
 let active = 0
 const waiting: Array<() => void> = []
 async function inSlot<R>(read: () => Promise<R>, signal?: AbortSignal) {
@@ -666,6 +684,7 @@ export async function limitedMap<T, R>(
   items: readonly T[],
   read: (item: T, index: number) => Promise<R>,
   signal?: AbortSignal,
+  lane?: 'summary' | 'detail' | 'openingRates',
 ): Promise<R[]> {
   const results = new Array<R>(items.length)
   let next = 0
@@ -675,14 +694,16 @@ export async function limitedMap<T, R>(
       signal?.throwIfAborted()
       const index = next++
       try {
-        results[index] = await inSlot(() => read(items[index], index), signal)
+        if (lane === 'summary') await waitForDetail(signal)
+        signal?.throwIfAborted()
+        results[index] = lane === 'detail' || lane === 'openingRates' ? await read(items[index], index) : await inSlot(() => read(items[index], index), signal)
       } catch (error) {
         failed = true
         throw error
       }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(2, items.length) }, worker))
+  await Promise.all(Array.from({ length: Math.min(lane === 'openingRates' ? 10 : 2, items.length) }, worker))
   signal?.throwIfAborted()
   return results
 }

@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type Dispatch, type SetStateAction 
 import { createPortal } from 'react-dom'
 import type { CellObject } from 'xlsx-js-style'
 import type { DialogState } from '../components/dialogs/Dialog'
-import { ApiError } from '../config/api'
+import { ApiError, intentHandlers, readGeneration } from '../config/api'
 import { PROJECT_BILLABLE_HOURS_OPTIONS } from '../config/projectBillableHours'
 import { DataTable } from '../components/tables/DataTable'
 import { SettingsIcon } from '../components/SettingsIcon'
@@ -88,6 +88,7 @@ async function mapBudgetPackages<T extends BudgetPackage, R>(
   packages: T[],
   read: (item: T, details?: WorkPackageDemandDetailsResponse) => Promise<R>,
   signal: AbortSignal = new AbortController().signal,
+  summary = false,
 ): Promise<R[]> {
   const size = packages.length > 10 ? 10 : 1
   const groups = Array.from({ length: Math.ceil(packages.length / size) }, (_, index) => packages.slice(index * size, (index + 1) * size))
@@ -108,13 +109,14 @@ async function mapBudgetPackages<T extends BudgetPackage, R>(
       entries.push(await read(item, rows?.[index] ?? undefined))
     }
     return entries
-  }, signal)
+  }, signal, summary ? 'summary' : undefined)
   return results.flat()
 }
 
+let budgetPrefetch: Promise<unknown> | undefined
 function loadBudgetEntries(projectId: string, packages: BudgetPackage[], currency: string, signal: AbortSignal) {
   return mapBudgetPackages(projectId, packages, async (item, details) =>
-    [item.id, await fetchWorkPackageBudgetSummary(projectId, item, currency, signal, details)] as const, signal)
+    [item.id, await fetchWorkPackageBudgetSummary(projectId, item, currency, signal, details)] as const, signal, true)
 }
 
 async function fetchWorkPackageBudgetSummary(projectId: string, workPackage: { id: string; name: string; type?: string }, currency: string, signal?: AbortSignal, loaded?: WorkPackageDemandDetailsResponse): Promise<WorkPackageBudgetSummary> {
@@ -349,7 +351,10 @@ export type SelectedWorkPackage = {
 
 type CreatedWorkPackage = Pick<ProjectWorkspaceResponse['workPackages'][number], 'id' | 'name' | 'description' | 'type' | 'startDate' | 'endDate'> & { unitId: string; unitQuantity: string }
 
-export function ProjectWorkspace({ workspace, initialProjectId = '', initialTab = 'Project Information', approvalMode = false, onApprovalBack, onTabChange, onWorkspaceChange, onOpenWorkPackage, onMessage, onDirtyChange, onBillingDirtyChange }: { workspace: ProjectWorkspaceResponse | null; initialProjectId?: string; initialTab?: string; approvalMode?: boolean; onApprovalBack?: () => void; onTabChange?: (tab: string) => void; onWorkspaceChange: Dispatch<SetStateAction<ProjectWorkspaceResponse | null>>; onOpenWorkPackage: (workPackage: SelectedWorkPackage) => void; onMessage: (state: DialogState) => void; onDirtyChange: (dirty: boolean) => void; onBillingDirtyChange: (dirty: boolean) => void }) {
+export function ProjectWorkspace({ openingHeader, workspace: storedWorkspace, initialProjectId = '', initialTab = 'Project Information', approvalMode = false, onApprovalBack, onTabChange, onWorkspaceChange, onOpenWorkPackage, onMessage, onDirtyChange, onBillingDirtyChange }: { openingHeader?: { id: string; name: string } | null; workspace: ProjectWorkspaceResponse | null; initialProjectId?: string; initialTab?: string; approvalMode?: boolean; onApprovalBack?: () => void; onTabChange?: (tab: string) => void; onWorkspaceChange: Dispatch<SetStateAction<ProjectWorkspaceResponse | null>>; onOpenWorkPackage: (workPackage: SelectedWorkPackage) => void; onMessage: (state: DialogState) => void; onDirtyChange: (dirty: boolean) => void; onBillingDirtyChange: (dirty: boolean) => void }) {
+  // Retain the last response for validation, never expose unverified editable data.
+  const [readyFor, setReadyFor] = useState('')
+  const workspace = initialProjectId && readyFor.toUpperCase() !== initialProjectId.trim().toUpperCase() ? null : storedWorkspace
   const [tab, setTabState] = useState(initialTab)
   const [billingDetailOpen, setBillingDetailOpen] = useState(false)
   const [editingProject, setEditingProject] = useState(false)
@@ -386,9 +391,12 @@ export function ProjectWorkspace({ workspace, initialProjectId = '', initialTab 
     : paymentTermCatalog
   const [savingProject, setSavingProject] = useState(false)
   const [createdWorkPackages, setCreatedWorkPackages] = useState<CreatedWorkPackage[]>([])
+  const verifiedSummaries = useRef(new Map<string, WorkPackageBudgetSummary>())
   const [workPackageSummaries, setWorkPackageSummaries] = useState<Record<string, WorkPackageBudgetSummary>>({})
   const [soldRevenue, setSoldRevenue] = useState<number | undefined>()
   const [workspaceLoading, setWorkspaceLoading] = useState(Boolean(initialProjectId.trim() && !workspace))
+  const contextReady = !workspaceLoading && !!readyFor && readyFor === workspace?.project.id &&
+    (!initialProjectId || readyFor.toUpperCase() === initialProjectId.trim().toUpperCase())
   const [approval, setApproval] = useState<ApprovalWorkflow | null>(null)
   const [approvalWorking, setApprovalWorking] = useState(false)
   useEffect(() => { setProjectDraft(workspace?.project || null); setResponsibilitiesDraft(workspace?.responsibilities || []); setEditingProject(false); setCreatedWorkPackages([]); setWorkPackageSummaries({}); setSoldRevenue(undefined) }, [workspace?.project.id])
@@ -411,18 +419,47 @@ export function ProjectWorkspace({ workspace, initialProjectId = '', initialTab 
     }).catch(() => undefined)
     return () => { cancelled = true }
   }, [internalProject, workspace?.project.id])
+  const budgetTimer = useRef<number | undefined>(undefined)
+  const budgetRead = useRef<{ epoch: number; until: number; active: boolean } | null>(null)
+  const budgetAllowed = contextReady && !!projectDraft && visibleTabs.some(item => item.label === 'Budget')
+  const cancelBudgetTimer = () => window.clearTimeout(budgetTimer.current)
   useEffect(() => {
-    const projectId = workspace?.project.id
-    const packages = workspace?.workPackages || []
-    const currency = workspace?.project.currency || ''
-    if (!projectId) return
-    const controller = new AbortController()
-    const { signal } = controller
-    void loadBudgetEntries(projectId, packages, currency, signal)
-      .then(entries => { if (!signal.aborted) setWorkPackageSummaries(Object.fromEntries(entries)) })
-      .catch(error => { if (!signal.aborted) console.error('Budget summary load failed', error) })
-    return () => controller.abort()
-  }, [workspace?.project.id, workspace?.project.currency, workspace?.workPackages])
+    verifiedSummaries.current.clear()
+    return () => {
+      cancelBudgetTimer()
+      budgetRead.current = null
+    }
+  }, [workspace?.project.id, workspace?.project.currency, workspace?.workPackages, budgetAllowed])
+
+  const requestBudget = (background: boolean) => {
+    if (!budgetAllowed || !workspace || !workspace.workPackages.length) return
+    const epoch = readGeneration()
+    const previous = budgetRead.current
+    if (previous?.epoch === epoch && (previous.active || previous.until > performance.now())) return
+    if (background && budgetPrefetch) return
+    const job = { epoch, until: 0, active: true }
+    budgetRead.current = job
+    const pending = loadBudgetEntries(workspace.project.id, workspace.workPackages, workspace.project.currency || '', new AbortController().signal)
+      .then(entries => {
+        if (budgetRead.current !== job || epoch !== readGeneration()) return
+        job.until = performance.now() + 10000
+        setWorkPackageSummaries(Object.fromEntries([...entries, ...verifiedSummaries.current]))
+      })
+      .catch(error => { if (budgetRead.current === job) console.error('Budget summary load failed', error) })
+      .finally(() => {
+        job.active = false
+        if (budgetPrefetch === pending) budgetPrefetch = undefined
+      })
+    if (background) budgetPrefetch = pending
+  }
+  const scheduleBudget = () => {
+    cancelBudgetTimer()
+    if (budgetAllowed && tab !== 'Budget') budgetTimer.current = window.setTimeout(() => requestBudget(true), 120)
+  }
+  useEffect(() => {
+    // Billing also consumes the package totals.
+    if (tab === 'Budget' || tab === 'Billing') requestBudget(false)
+  }, [tab, budgetAllowed, workspace?.project.id, workspace?.workPackages, workspace?.project.currency])
   useEffect(() => { onTabChange?.(tab) }, [tab, onTabChange])
   useEffect(() => { onDirtyChange(editingProject); return () => onDirtyChange(false) }, [editingProject, onDirtyChange])
   useEffect(() => { onBillingDirtyChange(billingDirty); return () => onBillingDirtyChange(false) }, [billingDirty, onBillingDirtyChange])
@@ -473,29 +510,24 @@ export function ProjectWorkspace({ workspace, initialProjectId = '', initialTab 
     let cancelled = false
     const controller = new AbortController()
     setWorkspaceLoading(true)
-    const workspaceRequest = projectService.getWorkspace(targetProjectId, controller.signal)
-    const masterDataRequest = projectService.getMasterData(false, controller.signal).then(data => {
-      if (!cancelled) setProjectMasterData(data)
-      return data
-    }).catch(() => null)
-    const workforceRequest = projectService.getWorkforce(true, controller.signal).then(data => {
-      const workforce = data.workforce || []
-      if (!cancelled) setWorkforceOptions(workforce)
-      return workforce
-    }).catch(() => [])
-
-    workspaceRequest
-      .then(nextWorkspace => {
+    setReadyFor('')
+    // Never install the preview in the editable workspace. The server joins
+    // full packages, roles and both directories under the same read generation.
+    projectService.getWorkspaceContext(targetProjectId, controller.signal)
+      .then(({ masterData, workforce, ...nextWorkspace }) => {
         if (cancelled) return
-        setProjectDraft(nextWorkspace.project)
-        setResponsibilitiesDraft(nextWorkspace.responsibilities)
-        onWorkspaceChange(nextWorkspace)
-        void Promise.all([masterDataRequest, workforceRequest]).then(([masterData, workforce]) => {
-          if (cancelled || !masterData) return
-          const { project } = withMasterDataNames(nextWorkspace, masterData, workforce)
-          setProjectDraft(current => current === nextWorkspace.project ? project : current)
-          onWorkspaceChange(current => current?.project === nextWorkspace.project ? { ...current, project } : current)
-        })
+        if (!masterData || !Array.isArray(workforce) || !Array.isArray(nextWorkspace.workPackages) ||
+            !Array.isArray(nextWorkspace.responsibilities) ||
+            nextWorkspace.project.id.toUpperCase() !== targetProjectId.toUpperCase()) {
+          throw new Error('Incomplete workspace')
+        }
+        const enriched = withMasterDataNames(nextWorkspace, masterData, workforce)
+        setProjectMasterData(masterData)
+        setWorkforceOptions(workforce)
+        setProjectDraft(enriched.project)
+        setResponsibilitiesDraft(enriched.responsibilities)
+        onWorkspaceChange(enriched)
+        setReadyFor(nextWorkspace.project.id)
       })
       .catch(error => {
         if (!cancelled) onMessage({ type: 'error', title: 'Project fetch failed', message: error instanceof ApiError ? error.message : 'Unable to fetch project details from SAP.' })
@@ -630,7 +662,29 @@ export function ProjectWorkspace({ workspace, initialProjectId = '', initialTab 
       setSavingProject(false)
     }
   }
+  useEffect(() => {
+    const controller = new AbortController()
+    const update = (event: Event) => {
+      const { projectId, workPackageId, refreshed } = (event as CustomEvent<{ projectId: string; workPackageId: string; refreshed: WorkPackageDemandDetailsResponse }>).detail
+      const pkg = workspace?.workPackages.find(row => row.id === workPackageId)
+      if (!workspace || workspace.project.id !== projectId || !pkg) return
+      void fetchWorkPackageBudgetSummary(projectId, pkg, workspace.project.currency || '', controller.signal, refreshed)
+        .then(summary => { if (!controller.signal.aborted) {
+          verifiedSummaries.current.set(workPackageId, summary)
+          setWorkPackageSummaries(prev => ({ ...prev, [workPackageId]: summary }))
+        } })
+        .catch(() => { if (!controller.signal.aborted) onMessage({ type: 'warning', title: 'Budget refresh failed', message: 'Reopen the project to check the saved amounts.' }) })
+    }
+    window.addEventListener('verified-work-package', update)
+    return () => { controller.abort(); window.removeEventListener('verified-work-package', update) }
+  }, [workspace])
+  const saveLock = useRef(false)
   const commitAllChanges = async () => {
+    if (!contextReady || saveLock.current) return false
+    saveLock.current = true
+    try { return await commitOnce() } finally { saveLock.current = false }
+  }
+  const commitOnce = async () => {
     const childSaves: Array<{ save: () => Promise<boolean | void>; validate?: () => string | DialogState | null }> = []
     const childDirtyChecks: Array<() => boolean> = []
     window.dispatchEvent(new CustomEvent<WorkspaceDirtyRequest>('workspace-dirty-request', { detail: { register: check => childDirtyChecks.push(check) } }))
@@ -652,6 +706,10 @@ export function ProjectWorkspace({ workspace, initialProjectId = '', initialTab 
       try { if (await item.save() === true) childChangesSaved = true }
       catch (reason) {
         setSavingProject(false)
+        if (reason instanceof Error && reason.name === 'SapReadbackWarning') {
+          onMessage({ type: 'warning', title: 'Check saved work package', message: reason.message })
+          return false
+        }
         onMessage({ type: 'error', title: 'Some changes need attention', message: reason instanceof Error ? reason.message : 'One or more project sections could not be saved. Your edit session is still open.' })
         return false
       }
@@ -703,21 +761,27 @@ export function ProjectWorkspace({ workspace, initialProjectId = '', initialTab 
     }
     onMessage({ type: 'warning', title: 'Discard project changes?', message: 'Your unsaved changes will be discarded. Do you want to continue?', confirmLabel: 'Discard', onConfirm: discardProjectChanges })
   }
-  const openProjectEdit = () => { setEditingProject(true); window.dispatchEvent(new CustomEvent('billing-edit-mode', { detail: true })); window.dispatchEvent(new CustomEvent('workspace-edit-mode', { detail: true })) }
+  const openProjectEdit = () => { if (!contextReady) return; setEditingProject(true); window.dispatchEvent(new CustomEvent('billing-edit-mode', { detail: true })); window.dispatchEvent(new CustomEvent('workspace-edit-mode', { detail: true })) }
   const takeApprovalAction = (action: 'approve' | 'reject') => {
     if (!workspace || !approval?.canAct) return
     onMessage({ type: 'warning', title: `${action === 'approve' ? 'Approve' : 'Reject'} project?`, message: `Confirm that you want to ${action} this project at Level ${approval.userLevel}.`, confirmLabel: action === 'approve' ? 'Approve' : 'Reject', onConfirm: () => { setApprovalWorking(true); projectService.actOnApproval(workspace.project.id, action).then(next => { setApproval(next); onMessage({ type: action === 'approve' ? 'success' : 'info', title: action === 'approve' ? 'Project approved' : 'Project rejected', message: `Your Level ${next.userLevel} decision was recorded.` }) }).catch(error => onMessage({ type: 'error', title: 'Approval action failed', message: error instanceof ApiError ? error.message : 'Unable to update approval.' })).finally(() => setApprovalWorking(false)) } })
   }
   const hasWorkPackageTotals = Object.keys(workPackageSummaries).length > 0
   const workPackageTotals = Object.values(workPackageSummaries).reduce((totals, item) => ({ effort: totals.effort + item.effort, cost: totals.cost + item.cost, revenue: totals.revenue + item.revenue }), { effort: 0, cost: 0, revenue: 0 })
-    return <div className={billingDetailOpen ? "workspace-billing-item-detail-mode" : ""}><div className="breadcrumb">Project Management / {approvalMode ? 'Approvals / Project Details' : 'Project Workspace'}</div>{workspace && projectDraft && <ProjectDetails data={{ ...workspace, project: projectDraft }} plannedSummary={hasWorkPackageTotals ? workPackageTotals : undefined} soldRevenueOverride={soldRevenue} hideRevenue={internalProject} editing={false} onChange={() => undefined} />}<div className="tabs workspace-tabs" role="tablist" aria-label="Project workspace sections">{visibleTabs.map(({ label, icon }) => {
+    return <div className={billingDetailOpen ? "workspace-billing-item-detail-mode" : ""}><div className="breadcrumb">Project Management / {approvalMode ? 'Approvals / Project Details' : 'Project Workspace'}</div>{workspaceLoading && !workspace && openingHeader && (
+      <div className="sap-project-details"><div className="sap-project-header-panel">
+        <div className="sap-project-headline-row">
+          <h1 className="sap-project-title">{openingHeader.name || 'Project Details'} ({openingHeader.id})</h1>
+        </div>
+      </div></div>
+    )}{workspace && projectDraft && <ProjectDetails data={{ ...workspace, project: projectDraft }} plannedSummary={hasWorkPackageTotals ? workPackageTotals : undefined} soldRevenueOverride={soldRevenue} hideRevenue={internalProject} editing={false} onChange={() => undefined} />}<div className="tabs workspace-tabs" role="tablist" aria-label="Project workspace sections">{visibleTabs.map(({ label, icon }) => {
       const disabled = label === 'Billing' && billingDisabled
-      return <button key={label} type="button" className={`tab workspace-tab ${tab === label && !disabled ? 'active' : ''} ${disabled ? 'disabled' : ''}`} onClick={() => { if (!disabled) setTab(label) }} role="tab" aria-selected={tab === label && !disabled} aria-disabled={disabled} disabled={disabled}><WorkspaceTabIcon name={icon} />{label}</button>
+      return <button key={label} type="button" className={`tab workspace-tab ${tab === label && !disabled ? 'active' : ''} ${disabled ? 'disabled' : ''}`} {...(label === 'Budget' && !disabled ? { onMouseEnter: scheduleBudget, onMouseLeave: cancelBudgetTimer, onFocus: scheduleBudget, onBlur: cancelBudgetTimer } : {})} onClick={() => { cancelBudgetTimer(); if (!disabled) { if (label === 'Budget') requestBudget(false); setTab(label) } }} role="tab" aria-selected={tab === label && !disabled} aria-disabled={disabled} disabled={disabled}><WorkspaceTabIcon name={icon} />{label}</button>
     })}</div><div className="workspace-content">{!workspace || !projectDraft ? workspaceLoading ? <div className="card empty workspace-loading-card" role="status" aria-live="polite"><span className="sap-loading-dots" aria-hidden="true"><i /><i /><i /></span><span>Loading project data from SAP...</span></div> : <div className="card empty">Select a project from <strong>Project Overview</strong> to view its SAP data.</div> : <>{workspace && projectDraft && <div style={{ display: tab === 'Project Information' ? 'contents' : 'none' }}><FullProjectDetails refreshOptions={() => refreshMasterData(false)} refreshPaymentTerms={() => {
       void projectService.getPaymentTermOptions().then(setPaymentTermCatalog).catch(() => {
         onMessage({ type: 'error', title: 'Refresh failed', message: 'Unable to refresh payment terms from SAP.' })
       })
-    }} project={projectDraft} savedStage={workspace.project.stage || workspace.project.status} masterData={projectMasterData} workforce={workforceOptions} paymentTermOptions={paymentTermOptions} editing={editingProject} onChange={changeProjectField} /><ProjectDescription value={projectDraft.description} editing={editingProject && canEditProjectFieldAtStage(savedStage, 'description')} onChange={value => changeProjectField('description', value)} /><ProjectResponsibilities onRemove={internalProject ? undefined : removeProjectResponsibility} refreshOptions={refreshPartners} key={`${workspace.project.id}-${editingProject}`} planning={responsibilitiesPlanning} roles={projectMasterData?.roles} items={responsibilitiesDraft} editing={editingProject && !responsibilitiesLocked} locked={responsibilitiesLocked} partners={projectMasterData?.businessPartners || []} workforce={workforceOptions} onPartnerChange={changeProjectResponsibility} />{approval && <ApprovalHierarchy approval={approval} working={approvalWorking} onAction={takeApprovalAction} onBack={() => onApprovalBack?.()} showActions={approvalMode} />}</div>}<div style={{ display: tab === 'Budget' ? 'contents' : 'none' }}><WorkPackages internalProject={isInternalProject(workspace.project)} onOpen={workPackage => onOpenWorkPackage({ ...workPackage, projectName: workspace.project.name, internalProject: isInternalProject(workspace.project) })} onMessage={onMessage} existing={workspace.workPackages} created={createdWorkPackages} setCreated={setCreatedWorkPackages} projectId={workspace.project.id} projectCurrency={codeFromDisplayValue(projectDraft.currency)} projectCompanyCode={codeFromDisplayValue(projectDraft.contractingCompanyCode)} projectCostCenter={codeFromDisplayValue(projectDraft.costCenter)} projectContext={{ name: projectDraft.name, customer: projectDraft.customer, manager: projectDraft.manager, status: projectDraft.status, stage: projectDraft.stage, startDate: projectDraft.startDate, endDate: projectDraft.endDate, blockedFunctions: projectDraft.blockedFunctions, customerCode: projectDraft.customerCode }} serviceUnits={projectMasterData?.serviceUnits || []} masterData={projectMasterData} onMasterDataChange={setProjectMasterData} editingMode={editingProject} budgetSummaries={workPackageSummaries} onBudgetSummariesChange={setWorkPackageSummaries} onWorkPackagesChange={workPackages => onWorkspaceChange(workspace ? { ...workspace, workPackages } : null)} /></div>{!internalProject && <><div style={{ display: tab === 'Billing' ? 'contents' : 'none' }}><Billing active={tab === 'Billing'} workPackages={workspace.workPackages} createdWorkPackages={createdWorkPackages} projectId={workspace.project.id} projectName={projectDraft.name} projectStage={projectDraft.stage} salesOrganization={codeFromDisplayValue(projectDraft.contractingCompanyCode)} projectCurrency={codeFromDisplayValue(projectDraft.currency)} projectProfitCenter={projectDraft.profitCenter} serviceOptions={[...(projectMasterData?.teamRoles || []), ...(projectMasterData?.additionalResourceTypes || []), ...(projectMasterData?.serviceUnits || [])]} budgetSummaries={workPackageSummaries} onMessage={onMessage} onBillingDirtyChange={setBillingDirty} onDetailPageChange={setBillingDetailOpen} onWorkPackagesChange={workPackages => onWorkspaceChange({ ...workspace, workPackages })} /></div><div style={{ display: tab === 'Billing Due Dates' ? 'contents' : 'none' }}><BillingDueDates projectId={workspace.project.id} projectName={projectDraft.name} projectCurrency={codeFromDisplayValue(projectDraft.currency)} projectStartDate={dateInputValue(projectDraft.startDate)} projectEndDate={dateInputValue(projectDraft.endDate)} workPackages={workspace.workPackages} active={tab === 'Billing Due Dates' && !billingDetailOpen} editing={editingProject} /></div></>}{tab === 'Attachments' && <ProjectAttachments key={workspace.project.id} projectId={workspace.project.id} canEdit={editingProject && !approvalMode} onMessage={onMessage} />}</>}</div>{workspace && !approvalMode && <div className="project-bottom-actions workspace-global-actions">{editingProject ? <><button className="primary" type="button" disabled={savingProject} onClick={saveProjectChanges}>{savingProject ? 'Saving...' : 'Save'}</button><button className="secondary" type="button" onClick={cancelProjectChanges} disabled={savingProject}>Cancel</button></> : <button className="primary" type="button" onClick={openProjectEdit}>Edit</button>}</div>}</div>
+    }} project={projectDraft} savedStage={workspace.project.stage || workspace.project.status} masterData={projectMasterData} workforce={workforceOptions} paymentTermOptions={paymentTermOptions} editing={editingProject} onChange={changeProjectField} /><ProjectDescription value={projectDraft.description} editing={editingProject && canEditProjectFieldAtStage(savedStage, 'description')} onChange={value => changeProjectField('description', value)} /><ProjectResponsibilities onRemove={internalProject ? undefined : removeProjectResponsibility} refreshOptions={refreshPartners} key={`${workspace.project.id}-${editingProject}`} planning={responsibilitiesPlanning} roles={projectMasterData?.roles} items={responsibilitiesDraft} editing={editingProject && !responsibilitiesLocked} locked={responsibilitiesLocked} partners={projectMasterData?.businessPartners || []} workforce={workforceOptions} onPartnerChange={changeProjectResponsibility} />{approval && <ApprovalHierarchy approval={approval} working={approvalWorking} onAction={takeApprovalAction} onBack={() => onApprovalBack?.()} showActions={approvalMode} />}</div>}<div style={{ display: tab === 'Budget' ? 'contents' : 'none' }}><WorkPackages internalProject={isInternalProject(workspace.project)} onOpen={workPackage => onOpenWorkPackage({ ...workPackage, projectName: workspace.project.name, internalProject: isInternalProject(workspace.project) })} onMessage={onMessage} existing={workspace.workPackages} created={createdWorkPackages} setCreated={setCreatedWorkPackages} projectId={workspace.project.id} projectCurrency={codeFromDisplayValue(projectDraft.currency)} projectCompanyCode={codeFromDisplayValue(projectDraft.contractingCompanyCode)} projectCostCenter={codeFromDisplayValue(projectDraft.costCenter)} projectContext={{ name: projectDraft.name, customer: projectDraft.customer, manager: projectDraft.manager, status: projectDraft.status, stage: projectDraft.stage, startDate: projectDraft.startDate, endDate: projectDraft.endDate, blockedFunctions: projectDraft.blockedFunctions, customerCode: projectDraft.customerCode }} serviceUnits={projectMasterData?.serviceUnits || []} masterData={projectMasterData} onMasterDataChange={setProjectMasterData} editingMode={editingProject} budgetSummaries={workPackageSummaries} onBudgetSummariesChange={setWorkPackageSummaries} onWorkPackagesChange={workPackages => onWorkspaceChange(workspace ? { ...workspace, workPackages } : null)} /></div>{!internalProject && <><div style={{ display: tab === 'Billing' ? 'contents' : 'none' }}><Billing active={tab === 'Billing'} workPackages={workspace.workPackages} createdWorkPackages={createdWorkPackages} projectId={workspace.project.id} projectName={projectDraft.name} projectStage={projectDraft.stage} salesOrganization={codeFromDisplayValue(projectDraft.contractingCompanyCode)} projectCurrency={codeFromDisplayValue(projectDraft.currency)} projectProfitCenter={projectDraft.profitCenter} serviceOptions={[...(projectMasterData?.teamRoles || []), ...(projectMasterData?.additionalResourceTypes || []), ...(projectMasterData?.serviceUnits || [])]} budgetSummaries={workPackageSummaries} onMessage={onMessage} onBillingDirtyChange={setBillingDirty} onDetailPageChange={setBillingDetailOpen} onWorkPackagesChange={workPackages => onWorkspaceChange({ ...workspace, workPackages })} /></div><div style={{ display: tab === 'Billing Due Dates' ? 'contents' : 'none' }}><BillingDueDates projectId={workspace.project.id} projectName={projectDraft.name} projectCurrency={codeFromDisplayValue(projectDraft.currency)} projectStartDate={dateInputValue(projectDraft.startDate)} projectEndDate={dateInputValue(projectDraft.endDate)} workPackages={workspace.workPackages} active={tab === 'Billing Due Dates' && !billingDetailOpen} editing={editingProject} /></div></>}{tab === 'Attachments' && <ProjectAttachments key={workspace.project.id} projectId={workspace.project.id} canEdit={editingProject && !approvalMode} onMessage={onMessage} />}</>}</div>{workspace && !approvalMode && <div className="project-bottom-actions workspace-global-actions">{editingProject ? <><button className="primary" type="button" disabled={!contextReady || savingProject} onClick={saveProjectChanges}>{savingProject ? 'Saving...' : 'Save'}</button><button className="secondary" type="button" onClick={cancelProjectChanges} disabled={savingProject}>Cancel</button></> : <button className="primary" type="button" disabled={!contextReady} onClick={openProjectEdit}>Edit</button>}</div>}</div>
 }
 
 function ApprovalHierarchy({ approval, working, onAction, onBack, showActions = true }: { approval: ApprovalWorkflow; working: boolean; onAction: (action: 'approve' | 'reject') => void; onBack: () => void; showActions?: boolean }) {
@@ -4042,11 +4106,19 @@ const downloadBulkResult = async (rows = bulkRows) => {
     if (column === 'information') return <span className="work-package-open" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" /></svg></span>
     return '-'
   }
-  const renderRows = (items: typeof all, label?: string) => <>{label && <tr className="budget-group-row"><td colSpan={shownColumns.length + (editing ? 1 : 0)}>{label}</td></tr>}{items.map(item => <tr key={item.id} className={`work-package-row${selectedCopyId === item.id ? ' budget-row-selected' : ''}`} tabIndex={0} onClick={event => rowNavigation.schedule(event, () => openDetails(item))} onDoubleClick={rowNavigation.cancel} onContextMenu={rowNavigation.cancel} onKeyDown={event => onRowKeyDown(event, item)} aria-label={`Open details for work package ${item.name}, ${item.id}`}>{editing && <td className="budget-row-select"><input type="radio" name={`work-package-copy-${projectId}`} checked={selectedCopyId === item.id} onClick={event => event.stopPropagation()} onChange={() => setSelectedCopyId(item.id)} aria-label={`Select ${item.name} to copy`} /></td>}{shownColumns.map(column => <td key={column.key} className={column.key === 'duration' ? 'budget-duration' : column.key === 'information' ? 'work-package-open' : numericBudgetColumns.has(column.key) ? `budget-numeric${column.key === 'cost' || column.key === 'revenue' ? ' budget-amount' : ''}` : undefined}>{renderCell(column.key, item)}</td>)}</tr>)}</>
+  const renderRows = (items: typeof all, label?: string) => <>{label && <tr className="budget-group-row"><td colSpan={shownColumns.length + (editing ? 1 : 0)}>{label}</td></tr>}{items.map(item => <tr key={item.id} className={`work-package-row${selectedCopyId === item.id ? ' budget-row-selected' : ''}`} tabIndex={0} onClick={event => rowNavigation.schedule(event, () => openDetails(item))} onDoubleClick={rowNavigation.cancel} onContextMenu={rowNavigation.cancel} {...(!editing && !Object.prototype.hasOwnProperty.call(drafts, item.id) && intentHandlers(signal => Promise.allSettled([
+      projectService.getWorkPackageDemandDetails({ ...item, projectId }, signal, true),
+      projectService.getWorkPackageFunctions(projectId, item.id, signal),
+      projectService.getDetailWorkspace(projectId, signal),
+    ]), true))} onKeyDown={event => onRowKeyDown(event, item)} aria-label={`Open details for work package ${item.name}, ${item.id}`}>{editing && <td className="budget-row-select"><input type="radio" name={`work-package-copy-${projectId}`} checked={selectedCopyId === item.id} onClick={event => event.stopPropagation()} onChange={() => setSelectedCopyId(item.id)} aria-label={`Select ${item.name} to copy`} /></td>}{shownColumns.map(column => <td key={column.key} className={column.key === 'duration' ? 'budget-duration' : column.key === 'information' ? 'work-package-open' : numericBudgetColumns.has(column.key) ? `budget-numeric${column.key === 'cost' || column.key === 'revenue' ? ' budget-amount' : ''}` : undefined}>{renderCell(column.key, item)}</td>)}</tr>)}</>
   const renderChoice = (column: { key: BudgetColumnKey; label: string }) => <div className={`column-choice${visibleColumns.includes(column.key) ? ' selected' : ''}${draggedColumn === column.key ? ' dragging' : ''}`} key={column.key} draggable onDragStart={() => setDraggedColumn(column.key)} onDragEnd={() => setDraggedColumn(null)} onDragOver={event => event.preventDefault()} onDrop={() => { if (draggedColumn) moveColumn(draggedColumn, column.key); setDraggedColumn(null) }}><span className="column-drag-handle" aria-hidden="true">â‹®â‹®</span><label><input type="checkbox" checked={visibleColumns.includes(column.key)} onChange={() => toggleColumn(column.key)} /><span>{column.label}</span></label></div>
 	const openDetails = (item: { id: string; wbsElementExternalID?: string; name: string; description?: string; type: string; startDate?: string; endDate?: string; unitId?: string; unitQuantity?: string }) => {
     rowNavigation.cancel()
     const draft = drafts[item.id]
+    // Join the row preview or start the details GET on direct navigation.
+    if (!editing && !draft) {
+      void projectService.getWorkPackageDemandDetails({ ...item, projectId }, undefined, true).catch(() => undefined)
+    }
     onOpen({ ...item, ...(draft ? { name: draft.name, description: draft.description, startDate: draft.startDate, endDate: draft.endDate } : {}), projectId, companyCode: projectCompanyCode, costCenter: projectCostCenter, customerCode: projectContext.customerCode, currency: projectCurrency, projectStage: projectContext.status || projectContext.stage, blockedFunctions: projectContext.blockedFunctions })
   }
   const onRowKeyDown = (event: React.KeyboardEvent<HTMLTableRowElement>, item: { id: string; name: string; type: string }) => {

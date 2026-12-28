@@ -1,3 +1,4 @@
+import { intentHandlers } from "../config/api";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DataTable } from "../components/tables/DataTable";
 import { SettingsIcon } from "../components/SettingsIcon";
@@ -105,7 +106,7 @@ function ValueHelpFilter({
 export function ProjectOverview({ onOpenWorkspace }: {
   onCreate: () => void;
   onCreateInternal: () => void;
-  onOpenWorkspace: (projectId: string) => void;
+  onOpenWorkspace: (projectId: string, name: string) => void;
 }) {
   const [projects, setProjects] = useState<ProjectListItem[]>([]);
   const [projectDetailsLoading, setProjectDetailsLoading] = useState(true);
@@ -140,18 +141,32 @@ export function ProjectOverview({ onOpenWorkspace }: {
     let cancelled = false;
     const controller = new AbortController();
     setProjectsLoading(true);
+    setProjectDetailsLoading(true);
     setProjectsError(false);
     let summaryFailed = false;
     const loadProjects = async () => {
       try {
-        const { projects } = await projectService.getRecentProjects(true, controller.signal);
+        const { projects, complete } = await projectService.getRecentProjects(true, controller.signal);
         if (!cancelled) {
           setProjects(projects);
           setProjectsLoading(false);
+          if (complete) {
+            setProjectDetailsLoading(false);
+            return;
+          }
         }
       } catch {
         summaryFailed = true;
       }
+      // Keep the enriched rows for filters and export. Allow an immediate
+      // navigation to cancel this second read before it starts.
+      if (!summaryFailed && !cancelled) {
+        await new Promise<void>(resolve => {
+          const timer = window.setTimeout(resolve, 1200);
+          controller.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+      }
+      if (cancelled) return;
       try {
         const { projects } = await projectService.getRecentProjects(false, controller.signal);
         if (!cancelled) {
@@ -172,7 +187,7 @@ export function ProjectOverview({ onOpenWorkspace }: {
     return () => { cancelled = true; controller.abort(); };
   }, [reloadProjects]);
   const loadProject = (id: string) => {
-    if (id.trim()) onOpenWorkspace(id.trim());
+    if (id.trim()) onOpenWorkspace(id.trim(), projects.find(row => row.id === id)?.name || '');
   };
   const orderedColumns = columnOrder
     .map((key) => columns.find((column) => column.key === key)!)
@@ -368,6 +383,7 @@ export function ProjectOverview({ onOpenWorkspace }: {
                       loadProject(item.id);
                     }
                   }}
+                  {...intentHandlers(signal => projectService.getWorkspaceContext(item.id, signal))}
                   aria-label={`Open project ${item.id} in Project Details`}
                 >
                   {shown.map((column) => (

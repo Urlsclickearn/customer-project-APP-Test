@@ -1,11 +1,49 @@
 import { createServer } from 'node:http'
+import { readFile } from 'node:fs/promises'
+import { PerformanceObserver } from 'node:perf_hooks'
 import { loadEnvFromFile } from './src/config/loadEnv.js'
 
 loadEnvFromFile()
 const { routeRequest, responseMetrics } = await import('./src/routes/projectRoutes.js')
-const { recordRequest, reportMetrics } = await import('./src/services/projectService.js')
+const { recordRequest, reportMetrics, startWarmup } = await import('./src/services/projectService.js')
 const { queueMetrics } = await import('./src/integrations/sapProjectIntegration.js')
 let peakMemory
+let gcMs = 0, longestGcMs = 0, groupPeak = 0, groupMiB = null
+new PerformanceObserver(list => {
+	for (const entry of list.getEntries()) {
+		gcMs += entry.duration
+		longestGcMs = Math.max(longestGcMs, entry.duration)
+	}
+}).observe({ entryTypes: ['gc'] })
+
+// Only sample a cgroup with a finite limit, never the host-wide root.
+async function locateGroup() {
+	const membership = await readFile('/proc/self/cgroup', 'utf8').catch(() => '')
+	for (const [root, suffix, usage, limit] of [
+		['/sys/fs/cgroup', membership.match(/^0::(.+)$/m)?.[1], 'memory.current', 'memory.max'],
+		['/sys/fs/cgroup/memory', membership.match(/^\d+:memory:(.+)$/m)?.[1], 'memory.usage_in_bytes', 'memory.limit_in_bytes'],
+	]) {
+		for (const dir of [suffix && root + suffix, root]) {
+			if (!dir || dir.includes('..')) continue
+			const bytes = Number(await readFile(dir + '/' + limit, 'utf8').catch(() => ''))
+			if (bytes === 512 * 1048576) return dir + '/' + usage
+		}
+	}
+}
+const memoryFile = await locateGroup()
+let sampling = false
+async function sampleGroup() {
+	if (!memoryFile || sampling) return
+	sampling = true
+	try {
+		groupMiB = Math.round(Number(await readFile(memoryFile, 'utf8')) / 1048576)
+		groupPeak = Math.max(groupPeak, groupMiB)
+		if (groupMiB >= 450) console.warn(JSON.stringify({ event: 'container_pressure', groupMiB }))
+	} catch { groupMiB = null } finally { sampling = false }
+}
+setInterval(sampleGroup, 1000).unref()
+await sampleGroup()
+console.log(JSON.stringify({ event: 'container_sample', groupMiB }))
 let warned = false
 function sampleMemory() {
 	const { rss, heapUsed, external, arrayBuffers } = process.memoryUsage()
@@ -15,7 +53,7 @@ function sampleMemory() {
 			externalAtPeakMiB: mib(external), buffersAtPeakMiB: mib(arrayBuffers),
 			atPeak: { ...queueMetrics(), ...responseMetrics() } }
 	}
-	if (!warned && rss >= 400 * 1048576) {
+	if ((!warned && rss >= 400 * 1048576) || rss > 475 * 1048576) {
 		warned = true
 		console.warn(JSON.stringify({ event: 'memory_pressure', ...peakMemory }))
 	}
@@ -23,7 +61,9 @@ function sampleMemory() {
 setInterval(sampleMemory, 1000).unref()
 setInterval(() => {
 	sampleMemory()
-	reportMetrics({ ...queueMetrics(), ...responseMetrics(), ...peakMemory })
+	reportMetrics({ ...queueMetrics(true), ...responseMetrics(), ...peakMemory, groupMiB,
+		groupPeakMiB: groupPeak || null, gcMs: Math.round(gcMs), longestGcMs: Math.round(longestGcMs) })
+	groupPeak = gcMs = longestGcMs = 0
 	peakMemory = undefined
 	warned = false
 }, 60000).unref()
@@ -59,6 +99,7 @@ const server = createServer((request, response) => {
 
 function startServer(port, retriesLeft) {
 	server.listen(port, () => {
+		if (process.env.CF_INSTANCE_INDEX != null) startWarmup()
 		console.log(`Customer Project API listening on ${port}`)
 	})
 

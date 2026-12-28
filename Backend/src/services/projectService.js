@@ -1,4 +1,5 @@
-import { findBillingInstructionsText, sapProjectIntegration } from '../integrations/sapProjectIntegration.js'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { detachWorkItemRead, timeDependency, cachedProjectRead, clearProjectReads, findBillingInstructionsText, masterDataCacheLifetime, sapProjectIntegration } from '../integrations/sapProjectIntegration.js'
 
 const DEFAULT_COMPANY_CODES = [
 	{ code: 'IN101', name: 'IN101' },
@@ -282,6 +283,9 @@ export async function getDemandOptions(type) {
 	const resourceTypes = { team: '0ACT', additional: '0ADL', expense: '0EXP', service: '0SRV' }
 	const resourceType = resourceTypes[type]
 	if (!resourceType) throw new Error('Unsupported demand option type.')
+	const cacheKey = ['expense', 'service'].includes(type) ? 'options:' + type : null
+	const hit = cacheKey && getCached(cacheKey)
+	if (hit) return hit
 	const pending = pendingDemandOptions.get(type)
 	if (pending) return pending
 	const read = type === 'team' ? sapProjectIntegration.getTeamRoleOptions
@@ -292,17 +296,19 @@ export async function getDemandOptions(type) {
 		.then(records => normalizeUniqueByCode(records
 			.filter(item => String(item.EngagementProjectResourceType || '').trim() === resourceType)
 			.map(item => ({ code: String(item.EngagementProjectResource || '').trim(), name: String(item.EngagementProjResourceText || '').trim() }))))
+		.then(rows => cacheKey && rows.length ? setCached(cacheKey, rows, 600000) : rows)
 		.finally(() => { if (pendingDemandOptions.get(type) === request) pendingDemandOptions.delete(type) })
 	pendingDemandOptions.set(type, request)
 	return request
 }
 
 const incomplete = new WeakSet()
+export const isPartialRead = value => incomplete.has(value)
 let pendingMasterData
 const pendingFreshMasterData = new Map()
 const pendingDemandOptions = new Map()
 
-export async function getMasterData({ fresh = false, forceRefresh = false } = {}) {
+export async function getMasterData({ fresh = false, forceRefresh = false, warm = false } = {}) {
 	if (fresh && !forceRefresh) {
 		let pending = pendingFreshMasterData.get('master-data')
 		if (!pending) {
@@ -319,11 +325,11 @@ export async function getMasterData({ fresh = false, forceRefresh = false } = {}
 		pendingOrganizations = undefined
 		workforceCache.delete('standard')
 	}
-	const cached = forceRefresh ? null : getCached('master-data')
+	const cached = forceRefresh || warm ? null : getCached('master-data')
 	if (cached) return cached
 
 	pendingMasterData ??= loadMasterData()
-		.then(payload => incomplete.has(payload) ? payload : setCached('master-data', payload))
+		.then(payload => incomplete.has(payload) ? payload : setCached('master-data', payload, masterDataCacheLifetime(CACHE_TTL_MS)))
 		.finally(() => { pendingMasterData = undefined })
 	return pendingMasterData
 }
@@ -332,11 +338,50 @@ const WORKFORCE_CACHE_TTL_MS = Number(process.env.WORKFORCE_CACHE_TTL_MS || 60_0
 const workforceCache = new Map()
 const pendingWorkforce = new Map()
 
-async function getCachedWorkforce(options = {}) {
+import { queueMetrics } from '../integrations/sapProjectIntegration.js'
+let backgroundBusy = false
+export function claimBackground() {
+	if (backgroundBusy || queueMetrics().queuedReads > 0) return false
+	backgroundBusy = true
+	return () => { backgroundBusy = false }
+}
+
+export function startWarmup() {
+	const next = new Map()
+	const tick = async () => {
+		for (const name of ['WorkforceSBU', 'MasterData']) {
+			const master = name === 'MasterData'
+			const entry = () => master ? inMemoryCache.get('master-data') : workforceCache.get('with-sbu')
+			const ttl = master ? CACHE_TTL_MS : WORKFORCE_CACHE_TTL_MS
+			const start = Date.now()
+			if (!(ttl > 0) || start < (next.get(name) || 0) ||
+				(entry()?.expiresAt || 0) > start + ttl / 5) continue
+			const release = claimBackground()
+			if (!release) break
+			const read = warm => master ? getMasterData({ warm }) : getCachedWorkforce({ includeSbu:true }, warm)
+			try {
+				const value = await read(true)
+				const end = Date.now()
+				const stored = entry()
+				const hit = stored?.value === value && stored?.expiresAt > end && await read(false) === value
+				console.log(JSON.stringify({ event:'reference_warm', name, ms:end-start, hit, lookupMs:Date.now()-end }))
+				// Respect a shorter UCON retry deadline without repeatedly refreshing during cooldown.
+				next.set(name, hit ? Math.min(stored.expiresAt, end + Math.floor(ttl * 0.75)) : end + 60000)
+			} catch {
+				next.set(name, Date.now() + 60000)
+				console.warn(JSON.stringify({ event:'reference_warm_failed', name }))
+			} finally { release() }
+		}
+		setTimeout(tick, 10000).unref()
+	}
+	setTimeout(tick, Number(process.env.CF_INSTANCE_INDEX || 0) * 3000).unref()
+}
+
+async function getCachedWorkforce(options = {}, warm = false) {
 	const key = options.includeSbu ? 'with-sbu' : 'standard'
 	const cached = workforceCache.get(key)
 	cacheAccess(cached && cached.expiresAt > Date.now())
-	if (cached && cached.expiresAt > Date.now()) return cached.value
+	if (!warm && cached && cached.expiresAt > Date.now()) return cached.value
 	if (!pendingWorkforce.has(key)) {
 		const pending = sapProjectIntegration.getWorkforceDirectory(options)
 			.then(value => { if (fitsCache(value)) workforceCache.set(key, { value, expiresAt: Date.now() + WORKFORCE_CACHE_TTL_MS }); return value })
@@ -626,7 +671,7 @@ export async function getCustomerPaymentTerms({ customerCode, companyCode }) {
 }
 
 export async function getWorkforceDirectory(options) {
-	const workforce = await getCachedWorkforce(options)
+	const workforce = await timedWorkforce(!!options?.includeSbu)
 	return { workforce }
 }
 
@@ -643,12 +688,15 @@ function selectableWorkItems(records) {
 
 export async function createWorkPackage(payload) {
 	const projectId = String(payload.projectId || '').trim()
-	const workItems = selectableWorkItems(payload.assignAllWorkItems === true
-		? await sapProjectIntegration.getWorkPackageWorkItems() : [])
-	let workPackageId = workPackageIdCache.get(projectId)
-	if (!workPackageId) {
-		workPackageId = await sapProjectIntegration.generateWorkPackageId(projectId)
-	}
+	return withWorkPackageBatchQueue(projectId, () => createSingleWorkPackage(projectId, payload))
+}
+
+async function createSingleWorkPackage(projectId, payload) {
+	const [records, workPackageId] = await Promise.all([
+		payload.assignAllWorkItems === true ? sapProjectIntegration.getWorkPackageWorkItems() : [],
+		workPackageIdCache.get(projectId) || sapProjectIntegration.generateWorkPackageId(projectId),
+	])
+	const workItems = selectableWorkItems(records)
 
 	const prefix = `${projectId}.1.`
 	const sequence = Number(String(workPackageId).slice(prefix.length))
@@ -695,6 +743,7 @@ async function assignWorkItems(projectId, workPackageId, workPackageName, workIt
 				Workitem: code,
 				Workitemname: name,
 			})
+			workItemsChanged()
 		} catch (error) {
 			console.warn(`[SAP] Could not assign work item ${code} to ${workPackageId}: ${error?.message || error}`)
 			failedWorkItems.push(code)
@@ -840,6 +889,7 @@ export async function createWorkPackagesBatch(payload) {
 			const chunkMeta = workItemRowMeta.slice(offset, offset + wiBatchSize)
 			try {
 				const wiOutcomes = await sapProjectIntegration.createWorkPackageWorkItemsBatch(chunkPayloads)
+				if (wiOutcomes.some(row => row?.status === 'success')) workItemsChanged()
 				chunkMeta.forEach((meta, idx) => {
 					if (wiOutcomes[idx]?.status !== 'success') {
 						const list = failedWorkItemsByRow.get(meta.rowIndex) || []
@@ -889,6 +939,7 @@ export async function createWorkPackageWorkItem(payload) {
 		Workitem: workItem,
 		Workitemname: String(payload.workItemName || '').trim(),
 	})
+	workItemsChanged()
 	return { status: 'success', message: 'Work item assigned successfully.' }
 }
 
@@ -911,6 +962,7 @@ export async function deleteWorkPackageWorkItem(payload) {
 		workPackageName: String(existing.WorkPackageName || workPackageName).trim(),
 		workItem,
 	})
+	workItemsChanged()
 	return { status: 'success', message: 'Work item unassigned successfully.' }
 }
 
@@ -1096,21 +1148,72 @@ async function withDemandCostContext(payload) {
 	return lookup
 }
 
+// Scope reference data and pending lookups to the same write generation.
+// Detached work can finish, but cannot populate the next generation.
+import { isConfirmedRateRead } from '../integrations/sapProjectIntegration.js'
+const confirmedCostMisses = new WeakSet()
+export const confirmedRateMiss = value => confirmedCostMisses.has(value) || isConfirmedRateRead(value)
+function newRateReads() {
+	return { organizations: new Map(), pending: new Map() }
+}
+let rateReads = newRateReads()
+
+function shareRateRead(state, kind, input, load) {
+	const key = kind + ':' + JSON.stringify(input)
+	if (key.length > 8192) return load()
+	const current = state.pending.get(key)
+	if (current) return current
+	if (state.pending.size >= 512) return load()
+	const result = Promise.resolve().then(load).finally(() => state.pending.delete(key))
+	state.pending.set(key, result)
+	return result
+}
+
+function readCostOrganization(state, org) {
+	const read = () => sapProjectIntegration.getDemandCostOrganization(org)
+	if (typeof org !== 'string' || !org.trim() || org.length > 128) return read()
+	const cached = state.organizations.get(org)
+	if (cached?.until > Date.now()) return cached.value
+	state.organizations.delete(org)
+	return shareRateRead(state, 'organization', org, async () => {
+		const value = await read()
+		if (state === rateReads && isConfirmedRateRead(value)) {
+			if (state.organizations.size >= 256) state.organizations.delete(state.organizations.keys().next().value)
+			state.organizations.set(org, { value, until: Date.now() + 300000 })
+		}
+		return value
+	})
+}
+
 export async function getDemandCostRate(payload) {
+	const state = rateReads
+	if (!payload.includeStandardCost) return loadDemandCostRate(payload, state)
+	return shareRateRead(state, 'cost', payload, () => loadDemandCostRate({ ...payload }, state))
+}
+
+async function loadDemandCostRate(payload, state) {
 	const lookup = await withDemandCostContext(payload)
 	// A project lookup needs its receiving company before choosing a rate rule.
 	if (lookup.projectId && !String(lookup.companyCode || '').trim()) return null
 	if (!payload.includeStandardCost) return sapProjectIntegration.getDemandCostRate(lookup)
-	const organization = await sapProjectIntegration.getDemandCostOrganization(lookup.deliveryServiceOrg)
-	const rate = await sapProjectIntegration.getDemandCostRate(lookup, organization)
-
-	try {
-		const standardRate = await sapProjectIntegration.getDemandCostRate(lookup, organization, false, true)
-		return { ...rate, standardRate }
-	} catch (error) {
-		console.warn('Standard demand cost rate lookup failed', error?.message)
+	const organization = await readCostOrganization(state, lookup.deliveryServiceOrg)
+	// Share identical SAP filters within this lookup only. Preserve rule order and optional standard rate.
+	const reads = new Map()
+	reads.proof = { complete: isConfirmedRateRead(organization), exhausted: 0 }
+	const [primary, standard] = await Promise.allSettled([
+		sapProjectIntegration.getDemandCostRate(lookup, organization, false, false, reads),
+		sapProjectIntegration.getDemandCostRate(lookup, organization, false, true, reads),
+	])
+	if (primary.status === 'rejected') throw primary.reason
+	const rate = primary.value
+	if (standard.status === 'rejected') {
+		console.warn('Standard demand cost rate lookup failed', standard.reason?.message)
 		return rate
 	}
+	const result = { ...rate, standardRate: standard.value }
+	if (rate === null && standard.value === null && reads.proof.complete && reads.proof.exhausted === 2 &&
+		state === rateReads) confirmedCostMisses.add(result)
+	return result
 }
 
 export async function saveDemandCostRate(payload) {
@@ -1118,6 +1221,11 @@ export async function saveDemandCostRate(payload) {
 }
 
 export async function getDemandRevenueRates(payload) {
+	if (payload.onlyTable507 !== true) return loadDemandRevenueRates(payload)
+	return shareRateRead(rateReads, 'revenue', payload, () => loadDemandRevenueRates(payload))
+}
+
+async function loadDemandRevenueRates(payload) {
 	const { projectId, rows = [], workPackageStartDate, workPackageEndDate } = payload
 	const salesOrganization = String(payload.salesOrganization ?? '').trim()
 	const needsDates = !(workPackageStartDate && workPackageEndDate) && rows.some(row => row.workPackage && !(row.workPackageStartDate && row.workPackageEndDate))
@@ -1899,6 +2007,36 @@ function resolveOrgName(orgOptions, value) {
 }
 
 // Concurrent requests can receive the same SAP array. Index that snapshot once.
+// Keep the complete dropdown catalog. Write/validation paths still read SAP directly.
+let catalogSnapshot, catalogRead
+// Only confirmed assignment changes, including partial batch success, change this catalog.
+export const catalogWriter = new AsyncLocalStorage()
+export let catalogGeneration = 0
+export function invalidateWorkItems() {
+	catalogGeneration++
+	catalogSnapshot = catalogRead = undefined
+	detachWorkItemRead()
+}
+function workItemsChanged() {
+	invalidateWorkItems()
+	const response = catalogWriter.getStore()
+	if (response && !response.headersSent) response.setHeader('x-work-items-changed', '1')
+}
+export function readWorkItemCatalog() {
+	if (catalogSnapshot?.expires > Date.now()) return Promise.resolve(catalogSnapshot.index)
+	if (catalogRead) return catalogRead
+	catalogSnapshot = undefined
+	const job = sapProjectIntegration.getWorkPackageWorkItems().then(rows => {
+		const index = indexWorkItems(rows)
+		if (catalogRead === job && rows.length && Buffer.byteLength(JSON.stringify([[...index.assigned], index.availableWorkItems])) <= 4 * 1024 * 1024) {
+			catalogSnapshot = { index, expires: Date.now() + 300000 }
+		}
+		return index
+	}).finally(() => { if (catalogRead === job) catalogRead = undefined })
+	catalogRead = job
+	return job
+}
+
 const workItemIndexes = new WeakMap()
 export function indexWorkItems(workItemRecords) {
 	const indexed = workItemIndexes.get(workItemRecords)
@@ -1930,25 +2068,29 @@ export function indexWorkItems(workItemRecords) {
 
 export async function getWorkPackageDemandDetails({ projectId, workPackageId, workPackageName, workPackageType }, sharedCatalog, grouped) {
 	const isServiceWorkPackage = ['U', 'SERVICE'].includes(String(workPackageType || '').trim().toUpperCase())
-	const [resourceDemands, staffingRecords, orgNames, workforceResponse, serviceRecords, workItemRecords] = await Promise.all([
+	let partial = false
+	const fallback = value => () => { partial = true; return value }
+	const [resourceDemands, staffingRecords, orgNames, workforceResponse, serviceRecords, catalog] = await Promise.all([
 		grouped?.demands?.get(workPackageId) ?? sapProjectIntegration.getWorkPackageResourceDemands({ workPackageId }),
 		grouped?.staffing?.get(workPackageId) ?? sapProjectIntegration.getWorkPackageStaffingData({ workPackageId }).catch(error => {
 			console.warn(`[SAP] Unable to load staffing data for work package ${workPackageId}: ${error?.message || error}`)
+			partial = true
 			return []
 		}),
-		getDemandOrganizations().catch(() => []),
-		getWorkforceDirectory().catch(() => ({ workforce: [] })),
+		getDemandOrganizations().catch(fallback([])),
+		getWorkforceDirectory().catch(fallback({ workforce: [] })),
 		isServiceWorkPackage
 			? grouped?.service?.get(workPackageId) ?? sapProjectIntegration.getWorkPackageServices({ workPackageId })
 			: Promise.resolve([]),
-		sharedCatalog ?? sapProjectIntegration.getWorkPackageWorkItems().catch(error => {
+		sharedCatalog ?? readWorkItemCatalog().catch(error => {
 			console.warn(`[SAP] Unable to load work items for work package ${workPackageId}: ${error?.message || error}`)
-			return []
+			partial = true
+			return indexWorkItems([])
 		}),
 	])
 	const workforce = workforceResponse?.workforce || []
 	const serviceRecord = serviceRecords.find(item => String(item.WorkPackage || '') === String(workPackageId))
-	const { assigned, availableWorkItems } = sharedCatalog ?? indexWorkItems(workItemRecords)
+	const { assigned, availableWorkItems } = catalog
 	const workItems = assigned.get(JSON.stringify([String(projectId).trim(), String(workPackageId).trim()])) || []
 	const staffingByDemand = new Map()
 	for (const record of staffingRecords) {
@@ -1975,7 +2117,7 @@ export async function getWorkPackageDemandDetails({ projectId, workPackageId, wo
 		staffingByDemand.set(key, employees)
 	}
 
-	return {
+	const result = {
 		workItems,
 		availableWorkItems,
 		team: resourceDemands.map(item => {
@@ -2053,11 +2195,18 @@ export async function getWorkPackageDemandDetails({ projectId, workPackageId, wo
 			currency: serviceRecord.EntProjElmntDlvbrlRevnCurrency || '',
 		} : null,
 	}
+	if (partial) incomplete.add(result)
+	return result
 }
 
 export async function updateProjectStage(projectId, projectStage) {
 	await sapProjectIntegration.updateProjectStage(projectId, projectStage)
 	return { status: 'success', message: 'Project stage updated successfully.', projectStage }
+}
+
+function billableHoursField(value) {
+	const hours = String(value ?? '').trim()
+	return hours ? { YY1_ProjectBillableDai_Cpr: hours } : {}
 }
 
 export async function updateProjectDetails(projectId, project) {
@@ -2091,7 +2240,7 @@ export async function updateProjectDetails(projectId, project) {
 		YY1_Billability1_Cpr: project.billability,
 		YY1_ExpenseBookingAllo_Cpr: project.expenseBookingAllowed,
 		YY1_OvertimeAllowed_Cpr: project.overtimeAllowed,
-		YY1_ProjectBillableDai_Cpr: project.projectBillableDailyHours,
+		...billableHoursField(project.projectBillableDailyHours),
 		YY1_SOWStatus_Cpr: project.sowStatus,
 		YY1_ContractingCompan_Cpr: project.contractingCompanyCode,
 		YY1_CustomerGroupName_Cpr: project.customerGroup,
@@ -2152,13 +2301,54 @@ function valueOf(record, ...keys) {
 	return ''
 }
 
-export async function getProjectWorkspace(projectId) {
-	const [data, masterData, workforce, projectRoles] = await Promise.all([
-		sapProjectIntegration.getProjectWorkspace(projectId),
-		getMasterData().catch(() => null),
-		getCachedWorkforce().catch(() => []),
-		sapProjectIntegration.getProjectRoles(projectId).catch(() => []),
+// Only the workspace screen needs the two option lists. Keep the plain API
+// unchanged for demand, billing and refresh callers. Never publish a partial
+// option set to an editable screen or store it as a successful context.
+function timedMaster() {
+	const hit = inMemoryCache.get('master-data')?.expiresAt > Date.now()
+	return timeDependency('MasterData', () => getMasterData(), hit ? 'hit' : pendingMasterData ? 'shared' : 'read')
+}
+function timedWorkforce(includeSbu = false) {
+	const key = includeSbu ? 'with-sbu' : 'standard'
+	const hit = workforceCache.get(key)?.expiresAt > Date.now()
+	return timeDependency(includeSbu ? 'WorkforceSBU' : 'Workforce', () => getCachedWorkforce({ includeSbu }),
+		hit ? 'hit' : pendingWorkforce.has(key) ? 'shared' : 'read')
+}
+export async function getWorkspaceContext(projectId, cacheRead, separateDirectory = false) {
+	const [workspace, masterData, workforce] = await Promise.all([
+		getProjectWorkspace(projectId, cacheRead),
+		timedMaster(),
+		separateDirectory ? [] : timedWorkforce(true),
 	])
+	if (incomplete.has(workspace) || incomplete.has(masterData) || !Array.isArray(workforce)) {
+		const error = new Error('Workspace data is incomplete. Please reopen the project.')
+		error.status = 503
+		throw error
+	}
+	return separateDirectory ? { ...workspace, masterData } : { ...workspace, masterData, workforce }
+}
+
+export async function getProjectWorkspace(projectId, cacheRead = false) {
+	let complete = true
+	const fallback = value => () => { complete = false; return value }
+	const read = async () => {
+		const [data, masterData, workforce, projectRoles] = await Promise.all([
+			sapProjectIntegration.getProjectWorkspace(projectId, cacheRead),
+			timedMaster().catch(fallback(null)),
+			timedWorkforce().catch(fallback([])),
+			timeDependency('Roles', () => cacheRead
+				? cachedProjectRead('roles:' + projectId, () => sapProjectIntegration.getProjectRoles(projectId))
+				: sapProjectIntegration.getProjectRoles(projectId)).catch(fallback([])),
+		])
+		if (incomplete.has(masterData)) complete = false
+		const workspace = await assembleWorkspace(projectId, data, masterData, workforce, projectRoles)
+		if (!complete) incomplete.add(workspace)
+		return workspace
+	}
+	return cacheRead ? cachedProjectRead('workspace:' + projectId, read, () => complete) : read()
+}
+
+async function assembleWorkspace(projectId, data, masterData, workforce, projectRoles) {
 	if (!data) {
 		const error = new Error(`Project ${projectId} was not found in SAP.`)
 		error.code = 'project-not-found'
@@ -2215,8 +2405,7 @@ export async function getProjectWorkspace(projectId) {
 	const stageNames = { P001: 'In Planning', P002: 'Contract Preparation', P003: 'In Execution', P004: 'Completed', P005: 'Closed' }
 	return {
 		project: {
-			id: project.ProjectID || projectId,
-			name: project.ProjectName || project.ProjectDescription || projectId,
+			...sapProjectIntegration.projectHeader(project, projectId),
 			customer: project.CustomerName || customer?.name || '',
 			manager: manager?.personFullName || '',
 			status: stageNames[project.ProjectStage] || project.ProjectStage || '',
@@ -2272,7 +2461,7 @@ let overviewVersion = 0
 let salesOrderRead
 function getOverviewOrders() {
 	const cached = getCached('overview-orders')
-	if (cached) return cached
+	if (cached) return Promise.resolve(cached)
 	if (!salesOrderRead) {
 		const version = overviewVersion
 		const pending = sapProjectIntegration.getCustomerProjectSalesOrders()
@@ -2282,10 +2471,13 @@ function getOverviewOrders() {
 	}
 	return salesOrderRead
 }
-export function invalidateOverview() {
+export function invalidateOverview(projectId, projectOnly = false) {
+	rateReads = newRateReads()
+	if (projectId !== null) clearProjectReads(projectId)
+	if (projectOnly) return
 	overviewVersion++
 	inMemoryCache.delete('overview-orders')
-	salesOrderRead = pendingRecentProjects = pendingFullRecentProjects = undefined
+	pendingSummary = salesOrderRead = pendingRecentProjects = pendingFullRecentProjects = undefined
 	recentProjectsCache = recentProjectRowsCache = undefined
 }
 let pendingRecentProjects
@@ -2296,10 +2488,16 @@ const RECENT_PROJECTS_CACHE_TTL_MS = Number(process.env.RECENT_PROJECTS_CACHE_TT
 let recentProjectsCache
 let recentProjectsCacheExpiresAt = 0
 
-let pendingFullRecentProjects
+let pendingFullRecentProjects, pendingSummary
 
 export async function getRecentProjects({ summary = false } = {}) {
-	if (summary) return loadRecentProjects({ summary: true })
+	if (summary) {
+		const version = overviewVersion
+		pendingSummary ??= loadRecentProjects({ summary: true }).finally(() => {
+			if (version === overviewVersion) pendingSummary = undefined
+		})
+		return pendingSummary
+	}
 	if (recentProjectsCache && recentProjectsCacheExpiresAt > Date.now()) return recentProjectsCache
 	const version = overviewVersion
 	pendingFullRecentProjects ??= loadRecentProjects()
@@ -2367,8 +2565,7 @@ async function loadRecentProjects({ summary = false } = {}) {
 			const salesOrder = salesOrdersByProjectId.get(project.ProjectID)
 			const projectType = project.ProjectCategory || ''
 			return {
-				id: project.ProjectID || '',
-				name: project.ProjectName || project.ProjectDescription || '',
+				...sapProjectIntegration.projectHeader(project),
 				customer: project.CustomerName || customer?.name || project.Customer || '',
 				manager: project.ProjectManagerName || manager?.personFullName || project.ProjManagerExtId || '',
 				salesOrder: project.SalesOrder || project.SalesOrderID || salesOrder?.SalesOrder || salesOrder?.SalesOrderID || '',
@@ -2395,9 +2592,10 @@ async function loadRecentProjects({ summary = false } = {}) {
 			}
 		}).filter(project => project.id),
 	}
+	if (!complete || incomplete.has(masterData)) incomplete.add(result)
 	if (!summary && complete && !incomplete.has(masterData) && version === overviewVersion && fitsCache(result)) {
 		recentProjectsCache = result
-		recentProjectsCacheExpiresAt = Date.now() + RECENT_PROJECTS_CACHE_TTL_MS
+		recentProjectsCacheExpiresAt = Date.now() + masterDataCacheLifetime(RECENT_PROJECTS_CACHE_TTL_MS)
 	}
 	return result
 }
@@ -2502,7 +2700,7 @@ async function createWithTimings(payload, measure, requestId) {
 			YY1_Billability1_Cpr: project.YY1_Billability1_Cpr,
 			YY1_ExpenseBookingAllo_Cpr: project.YY1_ExpenseBookingAllo_Cpr || '',
 			YY1_OvertimeAllowed_Cpr: project.YY1_OvertimeAllowed_Cpr || '',
-			YY1_ProjectBillableDai_Cpr: project.YY1_ProjectBillableDai_Cpr || '',
+			...billableHoursField(project.YY1_ProjectBillableDai_Cpr),
 			YY1_SOWStatus_Cpr: project.YY1_SOWStatus_Cpr || '',
 			YY1_ContractingCompan_Cpr: project.YY1_ContractingCompan_Cpr,
 			YY1_CustomerGroupName_Cpr: customerGroupNameCode,
@@ -2513,22 +2711,23 @@ async function createWithTimings(payload, measure, requestId) {
 		if (serviceOrganization) projectPayload.ServiceOrganization = serviceOrganization
 	}
 
+	const attemptedIds = new Set()
 	let projectResult
-	for (let attempt = 1; ; attempt += 1) {
+	for (;;) {
+		const id = projectPayload.ProjectID
+		attemptedIds.add(id)
 		try {
 			projectResult = await measure('create', () => sapProjectIntegration.createProject(projectPayload))
 			break
 		} catch (error) {
-			const status = error?.details?.status
-			const message = String(error?.details?.sapResponse || '').trim()
-			const duplicateId = (status === 400 && message ===
-				`ID ${projectPayload.ProjectID} is already used by a project or one of its structures.`) ||
-				(status === 409 && /\b(?:duplicate\s+project\s*id|project\s*id\s+(?:already exists|is duplicate|is already in use))\b/i.test(message))
-			console.warn(JSON.stringify({ event: 'project_post_failed', requestId, attempt, status, duplicateId }))
-			// Only retry an automatically allocated ID after SAP explicitly rejects
-			// it as a duplicate. Timeouts and other write failures are never retried.
-			if (requestedProjectId || !duplicateId || attempt >= 3) throw error
-			projectPayload.ProjectID = await measure('generateProjectId', () => sapProjectIntegration.generateProjectId(isInternal ? 'INTDEV' : undefined))
+			const details = error?.details
+			const collision = /\bID\s+(\S+)\s+is already used by a project or one of its structures\b/i.exec(details?.sapResponse)
+			if (requestedProjectId || attemptedIds.size >= 3 || details?.method !== 'POST' ||
+				details.status !== 400 || collision?.[1]?.toUpperCase() !== id.toUpperCase()) throw error
+			// generateProjectId reserves above this instance's last ID and the fresh SAP maximum.
+			const next = await measure('generateProjectId', () => sapProjectIntegration.generateProjectId(isInternal ? 'INTDEV' : undefined))
+			if (!next || attemptedIds.has(next)) throw error
+			projectPayload.ProjectID = next
 		}
 	}
 	let projectId = projectResult.projectId
