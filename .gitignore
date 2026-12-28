@@ -14,6 +14,14 @@ Frontend/dist.build-backup-*/
 .env
 .env.*
 !.env.example
+deploy-ready/
+DEPLOY-CHECKLIST.md
+loadtest/
+.github/workflows/loadtest.yml
+*.log
+*.env
+*.pem
+*.key
 
 # Dependencies and generated builds
 node_modules/

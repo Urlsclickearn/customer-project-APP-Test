@@ -55,16 +55,37 @@ export function approvalDetails(projectId, workspace, actor) {
 	return { ...workflow, completed: completed(workflow), rejected: rejected(workflow), currentLevel: current?.level || null, currentStage: completed(workflow) ? 'Fully Approved' : rejected(workflow) ? 'Rejected' : current ? `Level ${current.level} – ${current.roleName}` : 'Not Started', userLevel: userLevel.level, userState, canAct: userState === 'action_required' }
 }
 
+// Only share the in-flight workspace read. Actor checks always run separately.
+const pendingInboxReads = new Map()
+export function invalidateInboxReads() {
+	pendingInboxReads.clear()
+}
+
+function inboxResponsibilities(id) {
+	if (!pendingInboxReads.has(id)) {
+		const job = getProjectWorkspace(id).then(workspace => workspace.responsibilities)
+			.finally(() => { if (pendingInboxReads.get(id) === job) pendingInboxReads.delete(id) })
+		pendingInboxReads.set(id, job)
+	}
+	return pendingInboxReads.get(id)
+}
+
 export async function getApprovalInbox(actor) {
 	const { projects } = await getRecentProjects()
 	const items = []
-	for (const project of projects) {
-		try {
-			const workspace = await getProjectWorkspace(project.id)
-			const approval = approvalDetails(project.id, workspace, actor)
-			items.push({ project, approval })
-		} catch (error) {
-			if (error?.code !== 'not-an-approver') console.warn(`Approval inbox skipped ${project.id}:`, error?.message || error)
+	// Resolve two workspaces at a time, keeping the existing workflow and display order.
+	for (let i = 0; i < projects.length; i += 2) {
+		const batch = projects.slice(i, i + 2)
+		const reads = await Promise.allSettled(batch.map(project => inboxResponsibilities(project.id)))
+		for (const [index, project] of batch.entries()) {
+			try {
+				const result = reads[index]
+				if (result.status === 'rejected') throw result.reason
+				const approval = approvalDetails(project.id, { responsibilities: result.value }, actor)
+				items.push({ project, approval })
+			} catch (error) {
+				if (error?.code !== 'not-an-approver') console.warn(`Approval inbox skipped ${project.id}:`, error?.message || error)
+			}
 		}
 	}
 	return { inProgress: items.filter(item => !item.approval.completed), approved: items.filter(item => item.approval.completed) }

@@ -4,7 +4,7 @@ import type { DialogState } from '../components/dialogs/Dialog'
 import { ApiError } from '../config/api'
 import { DataTable } from '../components/tables/DataTable'
 import { SettingsIcon } from '../components/SettingsIcon'
-import { isInternalProject, projectService, type CreateDemandRequest as DemandRequest, type Option, type ProjectMasterData, type SapDemandDeleteKey, type WorkPackageDemandDetailsResponse } from '../services/projectService'
+import { isInternalProject, limitedMap, prioritizeDetails, projectService, type CreateDemandRequest as DemandRequest, type Option, type ProjectMasterData, type SapDemandDeleteKey, type WorkPackageDemandDetailsResponse } from '../services/projectService'
 import type { SelectedWorkPackage } from './ProjectWorkspace'
 import { formatMargin } from '../utils/formatMargin'
 import { calculatedMargin, convertAmount as convertAmountWithRates, convertedMoneyWithRates, currencyCode, groupTeamRows, isBillable, plannedDemandCost, summarizeWorkPackageBudget, teamGroupKey, type ExchangeRateValue } from '../utils/workPackageBudget'
@@ -28,6 +28,7 @@ type DemandRateDraft = { amount: string; currency: string }
 type CreateDemandRequest = DemandRequest & { savedTeamRevenueRate?: DemandRateDraft; revenueRateDraft?: DemandRateDraft; costRateDraft?: DemandRateDraft; standardCost?: { costPerHour: number | string | null; currency: string } }
 
 type DemandType = CreateDemandRequest['type']
+type DemandOptionType = 'team' | 'additional' | 'expense' | 'service'
 const DemandExchangeRates = createContext<{ projectCurrency: string; rates: Record<string, ExchangeRateValue> }>({ projectCurrency: '', rates: {} })
 type WorkspaceSaveRequest = { register: (save: () => Promise<boolean | void>) => void }
 type WorkspaceDirtyRequest = { register: (check: () => boolean) => void }
@@ -405,6 +406,8 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
   const [items, setItems] = useState<Record<DemandType, CreateDemandRequest[]>>({ team: [], additional: [], expense: [] })
   const [exchangeRatesLoading, setExchangeRatesLoading] = useState(false)
   const [exchangeRates, setExchangeRates] = useState<Record<string, ExchangeRateValue>>({})
+  const [rowsFor, setRowsFor] = useState<string | null>(null)
+  const [serviceReady, setServiceReady] = useState(false)
   const [loading, setLoading] = useState(Boolean(selectedWorkPackage))
   const [loadError, setLoadError] = useState('')
   const [expensesAvailable, setExpensesAvailable] = useState(true)
@@ -473,16 +476,18 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
       onMessage({ type: 'error', title: 'Refresh failed', message: 'Unable to refresh master data from SAP.' })
     })
   }
-  const demandOptionsRequest = useRef({ team: 0, additional: 0 })
-  const refreshedDemandOptions = useRef({ team: false, additional: false })
-  const refreshDemandOptions = async (type: 'team' | 'additional') => {
+  const demandOptionsRequest = useRef<Record<DemandOptionType, number>>({ team: 0, additional: 0, expense: 0, service: 0 })
+  const refreshedDemandOptions = useRef<Record<DemandOptionType, boolean>>({ team: false, additional: false, expense: false, service: false })
+  const refreshDemandOptions = async (type: DemandOptionType) => {
     const requestId = ++demandOptionsRequest.current[type]
     try {
       const options = await projectService.getDemandOptions(type)
       if (requestId !== demandOptionsRequest.current[type]) return
       refreshedDemandOptions.current[type] = true
-      const setOptions = type === 'team' ? setTeamRoles : setAdditionalResourceTypes
-      setOptions(options)
+      if (type === 'team') setTeamRoles(options)
+      else if (type === 'additional') setAdditionalResourceTypes(options)
+      else if (type === 'expense') setExpenseTypes(options)
+      else setServiceUnits(options)
     } catch {
       if (requestId !== demandOptionsRequest.current[type]) return
       onMessage({ type: 'error', title: 'Demand options refresh failed', message: 'Unable to refresh demand options from SAP.' })
@@ -491,7 +496,28 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
   const [expenseTypes, setExpenseTypes] = useState<Option[]>([])
   const [workItems, setWorkItems] = useState<WorkPackageDemandDetailsResponse['workItems']>([])
   const visibleWorkItems = assignedWorkItemsDraft ?? workItems
+  const rowKey = JSON.stringify([selectedWorkPackage?.projectId, selectedWorkPackage?.id, reloadTick])
+  const [emergencyFor, setEmergencyFor] = useState<string | null>(null)
+  const requiresServiceRate = Boolean(selectedWorkPackage?.type === 'service' && serviceUnitId &&
+    servicePricingCompany && servicePricingOrg && servicePricingCustomer)
+  const ratesReady = !loading && rowsFor === rowKey && (!requiresServiceRate || serviceReady)
+  const rowsLoading = !loadError && (rowsFor !== rowKey || (!editing && !ratesReady && emergencyFor !== rowKey))
   const loadedWorkPackageId = useRef<string | null>(null)
+  // The workspace delays row navigation for text selection. Count that time too.
+  const openingRow = useRef<{ label: string; at: number } | null>(null)
+  useEffect(() => {
+    const remember = (event: MouseEvent | KeyboardEvent) => {
+      if ('key' in event && event.key !== 'Enter' && event.key !== ' ') return
+      const row = event.target instanceof Element && event.target.closest('.work-package-row')
+      if (row) openingRow.current = { label: row.getAttribute('aria-label') || '', at: event.timeStamp }
+    }
+    document.addEventListener('click', remember, true)
+    document.addEventListener('keydown', remember, true)
+    return () => {
+      document.removeEventListener('click', remember, true)
+      document.removeEventListener('keydown', remember, true)
+    }
+  }, [])
   const exchangeRateRequestKey = useRef('')
   const draftWorkItemsByPackage = useRef(new Map<string, WorkPackageDemandDetailsResponse['workItems']>())
   const [draftWorkPackage, setDraftWorkPackage] = useState<SelectedWorkPackage | null>(null)
@@ -616,7 +642,7 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
 			? { ...item, standardCost: undefined, costRateDraft: undefined, costPerHour: '', costCurrency: '', expenseCost: '0' }
 			: item)
 		setItems(current => ({ ...current, [type]: refreshedItems }))
-		void Promise.all(changed.map(async ({ item, index }) => {
+		void limitedMap(changed, async ({ item, index }) => {
 			const activityType = String(item.resourceId || '').trim()
 			const deliveryServiceOrg = String(item.deliveryServiceOrg || '').trim()
 			const companyCode = String(selectedWorkPackage.companyCode || '').trim()
@@ -669,14 +695,30 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
 			} catch (error) {
 				console.warn('SAP demand cost-rate refresh failed', error)
 			}
-		}))
+		})
 	}
   useEffect(() => {
-    projectService.getMasterData().then(data => { setDeliveryOrganizationDivisions(data.deliveryOrganizationDivisions || []); setDeliveryOrganizations(data.orgIds || []); if (!refreshedDemandOptions.current.team) setTeamRoles(data.teamRoles || []); if (!refreshedDemandOptions.current.additional) setAdditionalResourceTypes(data.additionalResourceTypes || []); setExpenseTypes(data.expenseTypes || []); setServiceUnits(data.serviceUnits || []) }).catch(() => { setDeliveryOrganizationDivisions([]); setDeliveryOrganizations([]); setTeamRoles([]); setAdditionalResourceTypes([]); setExpenseTypes([]); setServiceUnits([]) })
+    projectService.getMasterData().then(data => { setDeliveryOrganizationDivisions(data.deliveryOrganizationDivisions || []); setDeliveryOrganizations(data.orgIds || []); if (!refreshedDemandOptions.current.team) setTeamRoles(data.teamRoles || []); if (!refreshedDemandOptions.current.additional) setAdditionalResourceTypes(data.additionalResourceTypes || []); if (!refreshedDemandOptions.current.expense) setExpenseTypes(data.expenseTypes || []); if (!refreshedDemandOptions.current.service) setServiceUnits(data.serviceUnits || []) }).catch(() => { setDeliveryOrganizationDivisions([]); setDeliveryOrganizations([]); setTeamRoles([]); setAdditionalResourceTypes([]); setExpenseTypes([]); setServiceUnits([]) })
   }, [])
   useEffect(() => {
     if (!selectedWorkPackage) return
     if (loadedWorkPackageId.current === selectedWorkPackage.id) return
+    const opening = openingRow.current
+    openingRow.current = null
+    const openedAt = opening?.label.endsWith(', ' + selectedWorkPackage.id) ? opening.at : performance.now()
+    let fallback: (() => void) | undefined
+    let expired = false
+    setEmergencyFor(null)
+    const revealTimer = window.setTimeout(() => {
+      if (cancelled) return
+      expired = true
+      setEmergencyFor(rowKey)
+      if (fallback) fallback()
+      else {
+        setItems({ team: [], additional: [], expense: [] })
+        setLoadError('Unable to load this work package data from SAP.')
+      }
+    }, Math.max(0, openedAt + 15000 - performance.now()))
     loadedWorkPackageId.current = null
     setEditing(false)
     setEditSnapshot(null)
@@ -686,15 +728,34 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
     setServiceRate(null)
     setServiceRateDraft(null)
     let cancelled = false
+    setRowsFor(null)
+    setServiceReady(false)
+    const release = prioritizeDetails()
+    const controller = new AbortController()
     setLoading(true)
     setLoadError('')
     setServiceDetails(null)
     setWorkItems([])
-    Promise.all([
-      projectService.getWorkPackageDemandDetails(selectedWorkPackage),
-      projectService.getWorkspace(selectedWorkPackage.projectId).catch(() => null),
-    ])
-      .then(async ([data, workspace]) => {
+    const workspaceRead = projectService.getDetailWorkspace(selectedWorkPackage.projectId, controller.signal).catch(() => null)
+    projectService.getWorkPackageDemandDetails(selectedWorkPackage, controller.signal, true)
+      .then(async data => {
+        if (cancelled) return
+        const showRows = (demands: CreateDemandRequest[]) => {
+          setItems({
+            team: demands.filter(item => item.type === 'team').map(item => withDefaultBillingCategory({ ...item, currency: selectedWorkPackage.currency, costCurrency: item.costCurrency || item.currency || selectedWorkPackage.currency, revenueCurrency: item.revenueCurrency || item.currency || selectedWorkPackage.currency, staffedResources: item.staffedResources?.map(resource => ({ ...resource, assignmentPeriod: `${selectedWorkPackage.startDate || '-'} - ${selectedWorkPackage.endDate || '-'}` })) })),
+            additional: demands.filter(item => item.type === 'additional').map(item => withDefaultBillingCategory({ ...item, currency: selectedWorkPackage.currency, costCurrency: item.costCurrency || item.currency || selectedWorkPackage.currency, revenueCurrency: item.revenueCurrency || item.currency || selectedWorkPackage.currency })),
+            expense: demands.filter(item => item.type === 'expense').map(item => withDefaultBillingCategory({ ...item, currency: selectedWorkPackage.currency, costCurrency: item.costCurrency || item.currency || selectedWorkPackage.currency, revenueCurrency: item.revenueCurrency || item.currency || selectedWorkPackage.currency })),
+          })
+        }
+        fallback = () => {
+          setLoadError('')
+          showRows(data.team.map(restoreAdditionalResourceRates))
+          setRowsFor(rowKey)
+        }
+        if (expired) fallback()
+        setExpensesAvailable(data.expensesAvailable)
+        setWorkItems(draftWorkItemsByPackage.current.get(selectedWorkPackage.id) || data.workItems || [])
+        const workspace = await workspaceRead
         if (cancelled) return
         const currentWorkPackage = workspace?.workPackages.find(item => item.id === selectedWorkPackage.id)
         const packageContext = {
@@ -703,20 +764,24 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
           endDate: currentWorkPackage?.endDate || selectedWorkPackage.endDate,
           customerCode: workspace?.project.customerCode.trim() || selectedWorkPackage.customerCode,
         }
-        const [costedDemands, savedRates] = await Promise.all([
-          loadStandardCosts(data.team, packageContext),
-          loadSavedTeamRevenueRates(data.team, packageContext),
-        ])
+        let rateFailed = false
+        const failed = () => { rateFailed = true }
+        const [costedDemands, savedRates] = data.team.length ? await Promise.all([
+          loadStandardCosts(data.team, packageContext, failed, true),
+          loadSavedTeamRevenueRates(data.team, packageContext, failed),
+        ]) : [[], []]
         const demands = costedDemands.map((item, index) => ({ ...item, savedTeamRevenueRate: savedRates[index] }))
         if (cancelled) return
         const currentDescription = currentWorkPackage?.description ?? selectedWorkPackage.description ?? ''
         setDescription(currentDescription)
         setOriginalDescription(currentDescription)
-        setItems({
-          team: demands.filter(item => item.type === 'team').map(item => withDefaultBillingCategory({ ...item, currency: selectedWorkPackage.currency, costCurrency: item.costCurrency || item.currency || selectedWorkPackage.currency, revenueCurrency: item.revenueCurrency || item.currency || selectedWorkPackage.currency, staffedResources: item.staffedResources?.map(resource => ({ ...resource, assignmentPeriod: `${selectedWorkPackage.startDate || '-'} - ${selectedWorkPackage.endDate || '-'}` })) })),
-          additional: demands.filter(item => item.type === 'additional').map(item => withDefaultBillingCategory({ ...item, currency: selectedWorkPackage.currency, costCurrency: item.costCurrency || item.currency || selectedWorkPackage.currency, revenueCurrency: item.revenueCurrency || item.currency || selectedWorkPackage.currency })),
-          expense: demands.filter(item => item.type === 'expense').map(item => withDefaultBillingCategory({ ...item, currency: selectedWorkPackage.currency, costCurrency: item.costCurrency || item.currency || selectedWorkPackage.currency, revenueCurrency: item.revenueCurrency || item.currency || selectedWorkPackage.currency })),
-        })
+        // A service price can still be pending. Never replace settled rows with a preview.
+        if (selectedWorkPackage.type !== 'service' || rateFailed) window.clearTimeout(revealTimer)
+        if (rateFailed) setEmergencyFor(rowKey)
+        fallback = () => {}
+        setLoadError('')
+        showRows(demands)
+        setRowsFor(rowKey)
         setExpensesAvailable(data.expensesAvailable)
         setServiceDetails(data.serviceDetails ?? null)
         setServicePricingProject(workspace ? {
@@ -730,8 +795,7 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
         setOriginalServiceUnitId(loadedServiceUnitId)
         setServiceQuantity(loadedServiceQuantity)
         setOriginalServiceQuantity(loadedServiceQuantity)
-        setWorkItems(draftWorkItemsByPackage.current.get(selectedWorkPackage.id) || data.workItems || [])
-        loadedWorkPackageId.current = selectedWorkPackage.id
+        if (!rateFailed) loadedWorkPackageId.current = selectedWorkPackage.id
         setDraftWorkPackage({
           ...selectedWorkPackage,
           internalProject: workspace ? isInternalProject(workspace.project) : selectedWorkPackage.internalProject,
@@ -742,9 +806,9 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
       .catch(error => {
         if (!cancelled) setLoadError(error instanceof ApiError ? error.message : 'Unable to load this work package data from SAP.')
       })
-      .finally(() => { if (!cancelled) setLoading(false) })
-    return () => { cancelled = true }
-  }, [editingMode, reloadTick, selectedWorkPackage?.projectId, selectedWorkPackage?.id, selectedWorkPackage?.name, selectedWorkPackage?.description, selectedWorkPackage?.currency])
+      .finally(() => { release(); if (!cancelled) setLoading(false) })
+    return () => { cancelled = true; window.clearTimeout(revealTimer); controller.abort(); release() }
+  }, [reloadTick, selectedWorkPackage?.projectId, selectedWorkPackage?.id, selectedWorkPackage?.name, selectedWorkPackage?.description, selectedWorkPackage?.currency])
   const selectedWpIdForBulk = selectedWorkPackage?.id || ''
   const selectedWpProjectIdForBulk = selectedWorkPackage?.projectId || ''
   useEffect(() => {
@@ -774,18 +838,24 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
     window.addEventListener('work-package-work-items-draft-changed', onAssignedWorkItemsChange)
     return () => window.removeEventListener('work-package-work-items-draft-changed', onAssignedWorkItemsChange)
   }, [selectedWorkPackage?.id])
+  const saveInFlight = useRef(false)
+  const canEditRates = ratesReady && !!selectedWorkPackage && loadedWorkPackageId.current === selectedWorkPackage.id
   useEffect(() => {
     if (!editingMode && editingRef.current) { discardEditingRef.current(); return }
-    if (editingMode && !editingRef.current && selectedWorkPackage && !loading && loadedWorkPackageId.current === selectedWorkPackage.id) startEditingRef.current()
-  }, [editingMode, loading, selectedWorkPackage?.id])
+    if (editingMode && !editingRef.current && canEditRates) startEditingRef.current()
+  }, [editingMode, canEditRates, selectedWorkPackage?.id])
   useEffect(() => {
     const onSave = (event: Event) => {
       const detail = (event as CustomEvent<WorkspaceSaveRequest>).detail
+      if (selectedWorkPackage && editingMode && !canEditRates) {
+        detail?.register(async () => { throw new Error('Wait for work package rates before saving.') })
+        return
+      }
       if (editingRef.current) detail?.register(async () => await saveEditingRef.current())
     }
     window.addEventListener('workspace-save-request', onSave)
     return () => window.removeEventListener('workspace-save-request', onSave)
-  }, [])
+  }, [editingMode, canEditRates, selectedWorkPackage])
   useEffect(() => {
     const onDirtyCheck = (event: Event) => {
       const detail = (event as CustomEvent<WorkspaceDirtyRequest>).detail
@@ -803,6 +873,7 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
     if (loading || workPackage?.type !== 'service' || loadedWorkPackageId.current !== workPackage.id || !serviceUnitId
       || !servicePricingCompany || !servicePricingOrg || !servicePricingCustomer) return
     let cancelled = false
+    setServiceReady(false)
     projectService.recalculateDemandRevenueRates({
       projectId: workPackage.projectId,
       workPackageStartDate: workPackage.startDate,
@@ -811,6 +882,7 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
       customer: servicePricingCustomer,
       rows: [{ type: 'service', material: serviceUnitId, deliveryServiceOrg: servicePricingOrg, workItem: '', workPackage: workPackage.id }],
     }).then(({ rates: [rate] }) => {
+      if (!cancelled) setServiceReady(true)
       if (!cancelled) setServiceRate(rate ? { key: serviceRateKey, amount: rate.unitRate, currency: rate.currency || workPackage.currency, unit: rate.unit } : null)
     }).catch(() => {
       if (!cancelled) setServiceRate(null)
@@ -843,7 +915,7 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
   const executionStage = /execution/i.test(projectStage)
   const serviceAndQuantityEditable = /in\s+progress|contract\s+preparation/i.test(projectStage)
   const quantityEditable = executionStage || serviceAndQuantityEditable
-  const startEditing = () => { setEditSnapshot({ team: items.team.map(item => ({ ...item })), additional: items.additional.map(item => ({ ...item })), expense: items.expense.map(item => ({ ...item })) }); setOriginalDescription(description); setOriginalServiceUnitId(serviceUnitId); setOriginalServiceQuantity(serviceQuantity); setEditing(true) }
+  const startEditing = () => { if (!canEditRates) return; setEditSnapshot({ team: items.team.map(item => ({ ...item })), additional: items.additional.map(item => ({ ...item })), expense: items.expense.map(item => ({ ...item })) }); setOriginalDescription(description); setOriginalServiceUnitId(serviceUnitId); setOriginalServiceQuantity(serviceQuantity); setEditing(true) }
   const discardEditing = () => { setBlockedFunctionsDraft(null); setFunctionsDialog(null); setServiceRateDraft(null); if (editSnapshot) setItems(editSnapshot); setDescription(originalDescription); setServiceUnitId(originalServiceUnitId); setServiceQuantity(originalServiceQuantity); setEditSnapshot(null); setEditing(false) }
   const cancelEditing = () => window.dispatchEvent(new Event('workspace-cancel-click'))
   const finishSuccessfulSave = () => { setOriginalDescription(description); setOriginalServiceUnitId(serviceUnitId); setOriginalServiceQuantity(serviceQuantity) }
@@ -888,7 +960,12 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
   }
   const recalculate = async () => {
     const workPackage = selectedWorkPackage || draftWorkPackage
-    if (!workPackage || recalculating) return
+    if (!workPackage || recalculating || saving || !canEditRates || saveInFlight.current) {
+      onMessage({ type: 'info', title: 'Recalculation unavailable', message: saving || saveInFlight.current
+        ? 'A save is in progress. Wait for it to finish.'
+        : recalculating ? 'Recalculation is already running.' : 'Wait for the work package and rates to load.' })
+      return
+    }
     const rowRefs = (['team', 'additional', 'expense'] as DemandType[]).flatMap(type =>
       items[type].map((item, index) => ({ type, index, item })),
     )
@@ -919,8 +996,8 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
             billable: type !== 'team' || isBillable(item),
           })),
         }) : { rates: [] },
-        Promise.allSettled(rowRefs.map(({ type, item }) => item.resourceId && item.deliveryServiceOrg
-        ? projectService.getDemandCostRate({
+        distinctCosts(rowRefs.map(({ type, item }) => item.resourceId && item.deliveryServiceOrg
+        ? {
             includeStandardCost: type !== 'expense',
             projectId: workPackage.projectId,
             workPackageStartDate: workPackage.startDate,
@@ -932,8 +1009,8 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
             deliveryServiceOrg: item.deliveryServiceOrg || '',
             companyCode: workPackage.companyCode,
             intercompanyOnly: type === 'expense',
-          })
-        : Promise.resolve(null))),
+          }
+        : null)),
         canPriceService ? projectService.recalculateDemandRevenueRates({
           projectId: workPackage.projectId,
           workPackageStartDate: workPackage.startDate,
@@ -1030,7 +1107,8 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
   }
   const saveEditing = async (): Promise<boolean> => {
     const workPackage = selectedWorkPackage || draftWorkPackage
-    if (!editSnapshot || !workPackage) return false
+    if (!canEditRates || !editSnapshot || !workPackage) throw new Error('Wait for work package rates before saving.')
+    if (recalculating || saving || saveInFlight.current) throw new Error('Wait for the current save or recalculation to finish.')
     if (editedServiceRate !== undefined && (!/^\d+(?:\.\d+)?$/.test(editedServiceRate) || !Number.isFinite(Number(editedServiceRate)) || !servicePricingCompany || !servicePricingOrg || !servicePricingCustomer)) {
       const message = 'Enter a valid service revenue rate. Project Details must include a company code, service organization, and customer.'
       onMessage({ type: 'error', title: 'Service rate could not be saved', message })
@@ -1191,10 +1269,13 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
     }
     let updatedCount = 0
     let createdCount = 0
+    const createdRows = new Map<CreateDemandRequest, CreateDemandRequest>()
+    let writesComplete = false
+    saveInFlight.current = true
     setSaving(true)
     try {
       // Pricing must be saved before SAP receives any recalculated demand amounts.
-      for (const change of rateChanges.values()) await projectService.saveDemandRevenueRate(change)
+      for (const change of rateChanges.values()) await projectService.saveDemandRevenueRate({ ...change, projectId: workPackage.projectId })
       for (const [key, change] of costChanges) savedCosts.set(key, await projectService.saveDemandCostRate(change))
       const descriptionChanged = description !== originalDescription
       const serviceUnitChanged = serviceAndQuantityEditable && serviceUnitId !== originalServiceUnitId
@@ -1207,6 +1288,7 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
       })
       if (editedServiceRate !== undefined) {
         await projectService.saveDemandRevenueRate({
+          projectId: workPackage.projectId,
           material: serviceUnitId,
           deliveryServiceOrg: servicePricingOrg,
           customer: servicePricingCustomer,
@@ -1237,6 +1319,7 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
             deliveryServiceOrg: item.deliveryServiceOrg || '',
           }],
         }
+        createdRows.set(item, savedItem)
         setItems(current => ({ ...current, [type]: current[type].map(existing => existing.resourceDemandId === item.resourceDemandId ? { ...savedItem, revenueRateDraft } : existing) }))
         setEditSnapshot(current => current ? { ...current, [type]: [...current[type], savedItem] } : current)
       }
@@ -1256,37 +1339,107 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
       if (!functionChanges.length && !updatedCount && !createdCount && !rateChanges.size && !costChanges.size && !descriptionChanged && !serviceUnitChanged && !serviceQuantityChanged && editedServiceRate === undefined) {
         return false
       }
-      try {
-        await new Promise(resolve => window.setTimeout(resolve, 1500))
-        const refreshed = await projectService.getWorkPackageDemandDetails(workPackage)
+      const touched = new Set<string>()
+      for (const group of updateGroups) {
+        touched.add(demandKey(group.original))
+        for (const { item } of group.entries) touched.add(demandKey(item))
+      }
+      for (const { item } of creates) touched.add(demandKey(item))
+      for (const row of demandTypes.flatMap(type => recalculatedItems[type])) {
+        if (costChanges.has(costKey(row)) || rateChanges.has(JSON.stringify([row.resourceId?.trim() || '', row.deliveryServiceOrg?.trim() || '']))) {
+          touched.add(demandKey(row))
+        }
+      }
+      // No writes inside this callback. Compare the unmodified SAP amounts
+      // before restoring the confirmed pricing response used by develop.
+      writesComplete = true
+      const { refreshed, refreshedItems, differences, wp, rate, functions } = await confirmRead(async () => {
+        const [refreshed, workspace, service, functions] = await Promise.all([
+          projectService.getWorkPackageDemandDetails(workPackage, undefined, false, true),
+          descriptionChanged || serviceUnitChanged || serviceQuantityChanged ? projectService.getWorkspace(workPackage.projectId) : undefined,
+          editedServiceRate !== undefined ? projectService.recalculateDemandRevenueRates({
+            projectId: workPackage.projectId, workPackageStartDate: workPackage.startDate, workPackageEndDate: workPackage.endDate,
+            salesOrganization: servicePricingCompany, customer: servicePricingCustomer,
+            rows: [{ type: 'service', material: serviceUnitId, deliveryServiceOrg: servicePricingOrg, workItem: '', workPackage: workPackage.id }],
+          }) : undefined,
+          functionChanges.length ? projectService.getWorkPackageFunctions(workPackage.projectId, workPackage.id, new AbortController().signal) : undefined,
+        ])
         const refreshedItems: Record<DemandType, CreateDemandRequest[]> = {
           team: refreshed.team.filter(item => item.type === 'team').map(item => withDefaultBillingCategory({ ...item, currency: workPackage.currency, costCurrency: item.costCurrency || item.currency || workPackage.currency, revenueCurrency: item.revenueCurrency || item.currency || workPackage.currency, staffedResources: item.staffedResources?.map(resource => ({ ...resource, assignmentPeriod: `${workPackage.startDate || '-'} - ${workPackage.endDate || '-'}` })) })),
           additional: refreshed.team.filter(item => item.type === 'additional').map(item => withDefaultBillingCategory({ ...item, currency: workPackage.currency, costCurrency: item.costCurrency || item.currency || workPackage.currency, revenueCurrency: item.revenueCurrency || item.currency || workPackage.currency })),
           expense: refreshed.team.filter(item => item.type === 'expense').map(item => withDefaultBillingCategory({ ...item, currency: workPackage.currency, costCurrency: item.costCurrency || item.currency || workPackage.currency, revenueCurrency: item.revenueCurrency || item.currency || workPackage.currency })),
         }
+        let failed = false
+        const fail = () => { failed = true }
         const [team, additional, savedRates] = await Promise.all([
-          loadStandardCosts(retainRateCurrencies(refreshedItems.team, recalculatedItems.team).map(item => applyCost(item)), workPackage),
-          loadStandardCosts(retainRateCurrencies(refreshedItems.additional, recalculatedItems.additional).map(item => applyCost(item)), workPackage),
-          loadSavedTeamRevenueRates(refreshedItems.team, workPackage),
+          loadStandardCosts(retainRateCurrencies(refreshedItems.team, recalculatedItems.team), workPackage, fail),
+          loadStandardCosts(retainRateCurrencies(refreshedItems.additional, recalculatedItems.additional), workPackage, fail),
+          loadSavedTeamRevenueRates(refreshedItems.team, workPackage, fail),
         ])
         refreshedItems.team = team.map((item, index) => ({ ...item, savedTeamRevenueRate: savedRates[index] }))
         refreshedItems.additional = additional
         refreshedItems.expense = retainRateCurrencies(refreshedItems.expense, recalculatedItems.expense)
-        setItems(refreshedItems)
-        setEditSnapshot({ team: refreshedItems.team.map(item => ({ ...item })), additional: refreshedItems.additional.map(item => ({ ...item })), expense: refreshedItems.expense.map(item => ({ ...item })) })
-        setExpensesAvailable(refreshed.expensesAvailable)
-        setServiceDetails(refreshed.serviceDetails ?? null)
-        setWorkItems(refreshed.workItems || [])
-      } catch {
-        if (rateChanges.size || costChanges.size) {
-          setItems(current => ({
-            team: current.team.map(applySavedRate),
-            additional: current.additional.map(applySavedRate),
-            expense: current.expense.map(applySavedRate),
-          }))
-          setEditSnapshot(null)
-          setEditing(false)
+        const wp = workspace?.workPackages.find(row => row.id === workPackage.id)
+        const rate = service?.rates[0]
+        const differences = demandDifferences(recalculatedItems, refreshedItems, touched)
+        const check = (field: string, expected: unknown, actual: unknown, precision?: number) => {
+          if (precision === undefined ? expected !== actual : !sapNumberEqual(expected, actual, precision)) {
+            differences.push({ field, expected, actual })
+          }
         }
+        if (failed) check('rateLookupComplete', true, false)
+        for (const group of updateGroups) {
+          if (!('skills' in group.fields || 'billingControlCategory' in group.fields)) continue
+          const targets = new Set(group.entries.map(({ item }) => demandKey(item)))
+          const rows = refreshedItems[group.type].filter(item => targets.has(demandKey(item)))
+          if ('skills' in group.fields && rows.some(row => (row.skills || '').trim() !== (group.fields.skills || '').trim())) {
+            check('skills', '[redacted]', '[different]')
+          }
+          if ('billingControlCategory' in group.fields) {
+            const billable = isBillable({ ...group.original, ...group.fields })
+            if (rows.some(row => isBillable(row) !== billable)) check('billingControlCategory', billable, !billable)
+          }
+        }
+        if (descriptionChanged && wp?.description !== description) check('description', '[redacted]', '[different]')
+        if (serviceUnitChanged) check('unitId', serviceUnitId, wp?.unitId)
+        if (serviceQuantityChanged) check('unitQuantity', serviceQuantity, wp?.unitQuantity, 3)
+        if (editedServiceRate !== undefined) {
+          check('serviceRevenueRate', editedServiceRate, rate?.rate, 6)
+          check('serviceRateCurrency', serviceRateCurrency, rate?.currency)
+        }
+        for (const change of functionChanges) check('blocked', change.blocked, functions?.find(row => row.id === change.id)?.blocked)
+        for (const row of refreshedItems.team) {
+          const change = rateChanges.get(JSON.stringify([row.resourceId?.trim() || '', row.deliveryServiceOrg?.trim() || '']))
+          if (change && isBillable(row)) {
+            check('savedTeamRevenueRate.amount', change.rate, row.savedTeamRevenueRate?.amount, 6)
+            check('savedTeamRevenueRate.currency', change.currency, row.savedTeamRevenueRate?.currency)
+          }
+        }
+        for (const [key, change] of costChanges) {
+          const saved = savedCosts.get(key)
+          check('costPerHour', change.rate, saved?.costPerHour, 6)
+          check('costCurrency', change.currency, saved?.currency)
+        }
+        return { refreshed, refreshedItems, differences, wp, rate, functions }
+      })
+      if (!differences.length) {
+        refreshedItems.team = refreshedItems.team.map(item => applyCost(item))
+        refreshedItems.additional = refreshedItems.additional.map(item => applyCost(item))
+      }
+      setItems(refreshedItems)
+      setEditSnapshot({ team: refreshedItems.team.map(item => ({ ...item })), additional: refreshedItems.additional.map(item => ({ ...item })), expense: refreshedItems.expense.map(item => ({ ...item })) })
+      setExpensesAvailable(refreshed.expensesAvailable)
+      setServiceDetails(refreshed.serviceDetails ?? null)
+      setWorkItems(refreshed.workItems || [])
+      window.dispatchEvent(new CustomEvent('verified-work-package', { detail: { projectId: workPackage.projectId, workPackageId: workPackage.id, refreshed } }))
+      if (differences.length) {
+        if (wp && descriptionChanged) { setDescription(wp.description); setOriginalDescription(wp.description) }
+        if (wp && serviceUnitChanged) { setServiceUnitId(wp.unitId); setOriginalServiceUnitId(wp.unitId) }
+        if (wp && serviceQuantityChanged) { setServiceQuantity(wp.unitQuantity); setOriginalServiceQuantity(wp.unitQuantity) }
+        if (functions) setPackageFunctions(functions)
+        if (editedServiceRate !== undefined) setServiceRate(rate ? { key: serviceRateKey, amount: Number(rate.rate), currency: rate.currency, unit: serviceRateUnit } : null)
+        for (const difference of differences) console.warn('SAP save verification', difference)
+        throw verificationWarning('SAP returned different values for ' + [...new Set(differences.map(d => d.field))].join(', ') + '. The latest SAP data is shown. Review it before making further changes.')
       }
       finishSuccessfulSave()
       const rolesWithoutCostRates = items.team
@@ -1304,9 +1457,24 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
       }
       return true
     } catch (error) {
-      onMessage({ type: 'error', title: 'Work package update failed', message: apiErrorMessage(error) })
+      if (error instanceof Error && error.name === 'SapReadbackWarning') throw error
+      if (writesComplete) {
+        // The server acknowledged every write. A failed read must not leave
+        // the original drafts queued for another submit.
+        const acknowledged = (item: CreateDemandRequest) => applyCost(createdRows.get(item) || item)
+        const baseline = {
+          team: recalculatedItems.team.map(acknowledged),
+          additional: recalculatedItems.additional.map(acknowledged),
+          expense: recalculatedItems.expense.map(acknowledged),
+        }
+        setItems(baseline)
+        setEditSnapshot(structuredClone(baseline))
+        finishSuccessfulSave()
+        throw verificationWarning('SAP accepted the updates, but the fresh read failed. Displayed amounts are unverified. Refresh to check them before making new edits.')
+      }
       throw error
     } finally {
+      saveInFlight.current = false
       setSaving(false)
     }
   }
@@ -1337,22 +1505,22 @@ export function WorkPackageDetail({ selectedWorkPackage, onBack, onMessage, edit
     selected={blockedFunctionIds} mode={functionsDialog} editable={editing && !saving}
     onEdit={() => setFunctionsDialog('edit')} onClose={() => setFunctionsDialog(null)}
     onSave={ids => { setBlockedFunctionsDraft(ids); setFunctionsDialog(null) }} />}
-</div><div className="work-package-bulk-action"><button className="secondary" type="button" onClick={() => window.dispatchEvent(new CustomEvent('open-demand-set-bulk-upload'))}>Bulk upload</button></div></div></section>{selectedWorkPackage.type === 'service' && <section className="card service-details-section"><div className="card-header"><h2>Service Details</h2></div><div className={`service-details-grid${hideRevenue ? ' internal-service-details-grid' : ''}`}><div><span>Service:</span>{editing && serviceAndQuantityEditable ? <select onFocus={refreshMasterOptions} onPointerDown={refreshMasterOptions} aria-label="Service" value={serviceUnitId} onChange={event => setServiceUnitId(event.target.value)} disabled={loading || saving}><option value="">Select service</option>{serviceUnitId && !serviceUnits.some(unit => unit.code === serviceUnitId) && <option value={serviceUnitId}>{serviceName}</option>}{serviceUnits.map(unit => <option key={unit.code} value={unit.code}>{unit.name}</option>)}</select> : <strong>{loading ? 'Loading...' : serviceName}</strong>}</div><div><span>Quantity:</span>{editing && quantityEditable ? <><input aria-label="Quantity" type="number" min="0" step="any" value={serviceQuantity} onChange={event => setServiceQuantity(event.target.value)} disabled={loading || saving} /><small>{serviceDetails?.unit || ''}</small></> : <strong>{loading ? 'Loading...' : (serviceQuantity || serviceDetails?.quantity || '-')} <small>{serviceDetails?.unit || ''}</small></strong>}</div>{!hideRevenue && <><div><label htmlFor="service-revenue-rate" title={serviceRateUnit === 'H' ? undefined : `Price per ${serviceRateUnit}`}>Revenue / {serviceRateUnit === 'H' ? 'Hr' : 'Unit'}:</label>{editing && quantityEditable
+</div><div className="work-package-bulk-action"><button className="secondary" type="button" onClick={() => window.dispatchEvent(new CustomEvent('open-demand-set-bulk-upload'))}>Bulk upload</button></div></div></section>{selectedWorkPackage.type === 'service' && <section className="card service-details-section"><div className="card-header"><h2>Service Details</h2></div><div className={`service-details-grid${hideRevenue ? ' internal-service-details-grid' : ''}`}><div><span>Service:</span>{editing && serviceAndQuantityEditable ? <select onFocus={() => refreshDemandOptions("service")} onPointerDown={() => refreshDemandOptions("service")} aria-label="Service" value={serviceUnitId} onChange={event => setServiceUnitId(event.target.value)} disabled={loading || saving}><option value="">Select service</option>{serviceUnitId && !serviceUnits.some(unit => unit.code === serviceUnitId) && <option value={serviceUnitId}>{serviceName}</option>}{serviceUnits.map(unit => <option key={unit.code} value={unit.code}>{unit.name}</option>)}</select> : <strong>{loading ? 'Loading...' : serviceName}</strong>}</div><div><span>Quantity:</span>{editing && quantityEditable ? <><input aria-label="Quantity" type="number" min="0" step="any" value={serviceQuantity} onChange={event => setServiceQuantity(event.target.value)} disabled={loading || saving} /><small>{serviceDetails?.unit || ''}</small></> : <strong>{loading ? 'Loading...' : (serviceQuantity || serviceDetails?.quantity || '-')} <small>{serviceDetails?.unit || ''}</small></strong>}</div>{!hideRevenue && <><div><label htmlFor="service-revenue-rate" title={serviceRateUnit === 'H' ? undefined : `Price per ${serviceRateUnit}`}>Revenue / {serviceRateUnit === 'H' ? 'Hr' : 'Unit'}:</label>{editing && quantityEditable
       ? <input id="service-revenue-rate" type="number" min="0" step="any" disabled={!serviceUnitId || saving || recalculating} value={editedServiceRate ?? activeServiceRate?.amount ?? ''} onChange={event => {
         const amount = event.target.value
         setServiceRateDraft(amount === '' && !activeServiceRate || amount !== '' && Number(amount) === activeServiceRate?.amount ? null : { key: serviceRateKey, amount })
       }} />
-      : <strong>{activeServiceRate ? activeServiceRate.amount.toLocaleString(undefined, { maximumFractionDigits: 10 }) : '-'}</strong>}<small>{serviceRateCurrency}</small></div><div><span>{useCalculatedServiceRevenue ? 'Estimated Revenue:' : 'Revenue:'}</span><strong>{loading ? 'Loading...' : displayedServiceDetails?.revenue != null ? formatPlannedConvertedMoney(numeric(displayedServiceDetails.revenue), displayedServiceDetails.currency || currency, currency, true) : '-'}</strong></div></>}</div></section>}<DemandExchangeRates.Provider value={{ projectCurrency, rates: exchangeRates }}><DemandSection hideRevenue={hideRevenue} type="team" items={items.team} loading={loading} editing={editing || editingMode} executionMode={executionStage} deliveryOrganizations={deliveryOrganizations} teamRoles={teamRoles} refreshDemandOptions={refreshDemandOptions} refreshMasterOptions={refreshMasterOptions} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} workItems={visibleWorkItems} onItemsChange={nextItems => replaceDemands('team', nextItems)} onItemChange={(index, item) => updateDemand('team', index, item)} onCreate={() => setOpenType('team')} onDelete={deleteDemandRows} deleting={deleting} /><DemandSection hideRevenue={hideRevenue} type="additional" items={items.additional} loading={loading} editing={editing || editingMode} executionMode={executionStage} deliveryOrganizations={deliveryOrganizations} teamRoles={teamRoles} refreshDemandOptions={refreshDemandOptions} refreshMasterOptions={refreshMasterOptions} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} workItems={visibleWorkItems} onItemsChange={nextItems => replaceDemands('additional', nextItems)} onItemChange={(index, item) => updateDemand('additional', index, item)} onCreate={() => setOpenType('additional')} onDelete={deleteDemandRows} deleting={deleting} /><DemandSection hideRevenue={hideRevenue} type="expense" items={items.expense} loading={loading} editing={editing || editingMode} executionMode={executionStage} deliveryOrganizations={deliveryOrganizations} teamRoles={teamRoles} refreshDemandOptions={refreshDemandOptions} refreshMasterOptions={refreshMasterOptions} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} workItems={visibleWorkItems} unavailable={!expensesAvailable} onItemsChange={nextItems => replaceDemands('expense', nextItems)} onItemChange={(index, item) => updateDemand('expense', index, item)} onCreate={() => setOpenType('expense')} onDelete={deleteDemandRows} deleting={deleting} /></DemandExchangeRates.Provider>{hideRevenue && <ProjectAttachments
+      : <strong>{activeServiceRate ? activeServiceRate.amount.toLocaleString(undefined, { maximumFractionDigits: 10 }) : '-'}</strong>}<small>{serviceRateCurrency}</small></div><div><span>{useCalculatedServiceRevenue ? 'Estimated Revenue:' : 'Revenue:'}</span><strong>{loading ? 'Loading...' : displayedServiceDetails?.revenue != null ? formatPlannedConvertedMoney(numeric(displayedServiceDetails.revenue), displayedServiceDetails.currency || currency, currency, true) : '-'}</strong></div></>}</div></section>}<DemandExchangeRates.Provider value={{ projectCurrency, rates: exchangeRates }}><DemandSection hideRevenue={hideRevenue} type="team" items={items.team} loading={rowsLoading} editing={canEditRates && (editing || editingMode)} executionMode={executionStage} deliveryOrganizations={deliveryOrganizations} teamRoles={teamRoles} refreshDemandOptions={refreshDemandOptions} refreshMasterOptions={refreshMasterOptions} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} workItems={visibleWorkItems} onItemsChange={nextItems => replaceDemands('team', nextItems)} onItemChange={(index, item) => updateDemand('team', index, item)} onCreate={() => setOpenType('team')} onDelete={deleteDemandRows} deleting={deleting} /><DemandSection hideRevenue={hideRevenue} type="additional" items={items.additional} loading={rowsLoading} editing={canEditRates && (editing || editingMode)} executionMode={executionStage} deliveryOrganizations={deliveryOrganizations} teamRoles={teamRoles} refreshDemandOptions={refreshDemandOptions} refreshMasterOptions={refreshMasterOptions} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} workItems={visibleWorkItems} onItemsChange={nextItems => replaceDemands('additional', nextItems)} onItemChange={(index, item) => updateDemand('additional', index, item)} onCreate={() => setOpenType('additional')} onDelete={deleteDemandRows} deleting={deleting} /><DemandSection hideRevenue={hideRevenue} type="expense" items={items.expense} loading={rowsLoading} editing={canEditRates && (editing || editingMode)} executionMode={executionStage} deliveryOrganizations={deliveryOrganizations} teamRoles={teamRoles} refreshDemandOptions={refreshDemandOptions} refreshMasterOptions={refreshMasterOptions} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} workItems={visibleWorkItems} unavailable={!expensesAvailable} onItemsChange={nextItems => replaceDemands('expense', nextItems)} onItemChange={(index, item) => updateDemand('expense', index, item)} onCreate={() => setOpenType('expense')} onDelete={deleteDemandRows} deleting={deleting} /></DemandExchangeRates.Provider>{hideRevenue && <ProjectAttachments
     key={`${selectedWorkPackage.projectId}/${selectedWorkPackage.id}`}
     projectId={selectedWorkPackage.projectId}
     workPackageId={selectedWorkPackage.id}
-    canEdit={(editing || editingMode) && !loading && !saving}
+    canEdit={(editing || editingMode) && canEditRates && !saving}
     onMessage={onMessage}
   />}<div className={`project-bottom-actions work-package-bottom-actions${saving ? ' is-saving' : ''}`}>
-    {!editing ? <button className="primary" type="button" onClick={() => window.dispatchEvent(new Event('workspace-edit-click'))}>Edit</button> : <><button className="primary demand-recalculate-button" type="button" onClick={recalculate} disabled={saving || recalculating}>{recalculating ? 'Recalculating...' : 'Recalculate'}</button><button className="primary" type="button" onClick={() => window.dispatchEvent(new Event('workspace-save-click'))} disabled={saving || recalculating}>{saving ? 'Saving...' : 'Save'}</button><button className="secondary" type="button" onClick={cancelEditing} disabled={saving || recalculating}>Cancel</button></>}</div>{openType && <DemandModal hideRevenue={hideRevenue} deliveryOrganizationDivisions={deliveryOrganizationDivisions} type={openType} workPackage={selectedWorkPackage} workItems={workItems} teamRoles={teamRoles} refreshDemandOptions={refreshDemandOptions} refreshMasterOptions={refreshMasterOptions} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} onClose={() => setOpenType(null)} onCreated={created} onMessage={onMessage} />}</>
+    {!editing ? <button className="primary" type="button" onClick={() => { if (canEditRates) window.dispatchEvent(new Event('workspace-edit-click')) }}>Edit</button> : <><button className="primary demand-recalculate-button" type="button" onClick={recalculate} disabled={saving || recalculating}>{recalculating ? 'Recalculating...' : 'Recalculate'}</button><button className="primary" type="button" onClick={() => { if (canEditRates) window.dispatchEvent(new Event('workspace-save-click')) }} disabled={saving || recalculating}>{saving ? 'Saving...' : 'Save'}</button><button className="secondary" type="button" onClick={cancelEditing} disabled={saving || recalculating}>Cancel</button></>}</div>{openType && <DemandModal hideRevenue={hideRevenue} deliveryOrganizationDivisions={deliveryOrganizationDivisions} type={openType} workPackage={selectedWorkPackage} workItems={workItems} teamRoles={teamRoles} refreshDemandOptions={refreshDemandOptions} refreshMasterOptions={refreshMasterOptions} additionalResourceTypes={additionalResourceTypes} expenseTypes={expenseTypes} onClose={() => setOpenType(null)} onCreated={created} onMessage={onMessage} />}</>
 }
 
-function DemandSection({ hideRevenue, type, items, loading, editing, executionMode, deliveryOrganizations, teamRoles, refreshDemandOptions, refreshMasterOptions, additionalResourceTypes, expenseTypes, workItems, unavailable = false, deleting, onItemsChange, onItemChange, onCreate, onDelete }: { refreshMasterOptions: () => void; hideRevenue: boolean; type: DemandType; items: CreateDemandRequest[]; loading: boolean; editing: boolean; executionMode: boolean; deliveryOrganizations: Array<{ code: string; name: string }>; teamRoles: Option[]; refreshDemandOptions: (type: 'team' | 'additional') => void; additionalResourceTypes: Option[]; expenseTypes: Option[]; workItems: WorkPackageDemandDetailsResponse['workItems']; unavailable?: boolean; deleting: boolean; onItemsChange: (items: CreateDemandRequest[]) => void; onItemChange: (index: number, item: CreateDemandRequest) => void; onCreate: () => void; onDelete: (type: DemandType, items: CreateDemandRequest[]) => void }) {
+function DemandSection({ hideRevenue, type, items, loading, editing, executionMode, deliveryOrganizations, teamRoles, refreshDemandOptions, refreshMasterOptions, additionalResourceTypes, expenseTypes, workItems, unavailable = false, deleting, onItemsChange, onItemChange, onCreate, onDelete }: { refreshMasterOptions: () => void; hideRevenue: boolean; type: DemandType; items: CreateDemandRequest[]; loading: boolean; editing: boolean; executionMode: boolean; deliveryOrganizations: Array<{ code: string; name: string }>; teamRoles: Option[]; refreshDemandOptions: (type: DemandOptionType) => void; additionalResourceTypes: Option[]; expenseTypes: Option[]; workItems: WorkPackageDemandDetailsResponse['workItems']; unavailable?: boolean; deleting: boolean; onItemsChange: (items: CreateDemandRequest[]) => void; onItemChange: (index: number, item: CreateDemandRequest) => void; onCreate: () => void; onDelete: (type: DemandType, items: CreateDemandRequest[]) => void }) {
   const exchangeRates = useContext(DemandExchangeRates)
   const columns: DetailColumn[] = type === 'additional' ? [{key:'type',label:'Type'},{key:'deliveryOrganization',label:'Delivery Organization'},{key:'workItem',label:'Work Item'},{key:'effort',label:'Quantity'},{key:'unit',label:'Unit of Measure'},{key:'standardCost',label:'Standard Cost'},{key:'costPerUnit',label:'Cost / Unit'},{key:'revenuePerUnit',label:'Revenue / Unit'},{key:'cost',label:'Cost (Planned)'},{key:'revenue',label:'Revenue (Planned)'},{key:'margin',label:'Margin'},{key:'billing',label:'Billing Control Category'},{key:'action',label:'',optionLabel:'Remove row'}] : [{key:'expenseType',label:'Expense Type'},{key:'cost',label:'Cost'},{key:'revenue',label:'Revenue'},{key:'margin',label:'Margin'},{key:'billing',label:'Billing Control Category'},{key:'action',label:'',optionLabel:'Remove row'}]
   const { shownColumns, settingsButton, settingsDialog } = useDetailColumns(hideRevenue ? columns.filter(column => !customerDemandColumnKeys.has(column.key)) : columns)
@@ -1459,7 +1627,7 @@ function DemandSection({ hideRevenue, type, items, loading, editing, executionMo
     const additionalTypeName = additionalResourceTypes.find(option => option.code === item.resourceId)?.name || item.roleName || item.resourceId || '-'
     const expenseTypeName = expenseTypes.find(option => option.code === item.resourceId)?.name || item.roleName || item.resourceId || '-'
     const additionalTypeCell = editing && !executionMode ? <SearchableTableDropdown value={item.resourceId || ''} onOpen={() => refreshDemandOptions('additional')} options={additionalResourceTypes.map(option => ({ value: option.code, label: `${option.code} - ${option.name}` }))} placeholder="Select type" searchPlaceholder="Search types..." emptyMessage="No resource types found" onChange={value => { const option = additionalResourceTypes.find(candidate => candidate.code === value); changeDisplayedItem(index, { ...item, resourceId: value, roleName: option?.name || value }) }} /> : additionalTypeName
-    const expenseTypeCell = editing ? <SearchableTableDropdown value={item.resourceId || ''} onOpen={refreshMasterOptions} options={expenseTypes.map(option => ({ value: option.code, label: `${option.code} - ${option.name}` }))} placeholder="Select expense type" searchPlaceholder="Search expense types..." emptyMessage="No expense types found" onChange={value => { const option = expenseTypes.find(candidate => candidate.code === value); changeDisplayedItem(index, { ...item, resourceId: value, roleName: option?.name || value }) }} /> : expenseTypeName
+    const expenseTypeCell = editing ? <SearchableTableDropdown value={item.resourceId || ''} onOpen={() => refreshDemandOptions("expense")} options={expenseTypes.map(option => ({ value: option.code, label: `${option.code} - ${option.name}` }))} placeholder="Select expense type" searchPlaceholder="Search expense types..." emptyMessage="No expense types found" onChange={value => { const option = expenseTypes.find(candidate => candidate.code === value); changeDisplayedItem(index, { ...item, resourceId: value, roleName: option?.name || value }) }} /> : expenseTypeName
     const convertedCost = convertedMoney(numeric(item.expenseCost), item.costCurrency || item.currency, item.currency)
     const convertedRevenue = convertedMoney(numeric(item.expenseRevenue), item.revenueCurrency || item.currency, item.currency)
     const convertedMargin = formatRowMargin(String(convertedCost.amount), String(convertedRevenue.amount), convertedCost.currency, convertedRevenue.currency)
@@ -1468,7 +1636,7 @@ function DemandSection({ hideRevenue, type, items, loading, editing, executionMo
   }) : <tr><td className="sap-empty-row-cell" colSpan={Math.max(headers.length,1)}>{loading ? <span className="sap-detail-loading" role="status" aria-live="polite"><span className="sap-loading-dots" aria-hidden="true"><i /><i /><i /></span><span>Loading data from SAP...</span></span> : emptyMessage}</td></tr>}</DataTable></div>{settingsDialog}</section>
 }
 
-function GroupedTeamSection({ hideRevenue, items, loading, editing, deleting, executionMode, deliveryOrganizations, teamRoles, refreshDemandOptions, refreshMasterOptions, workItems, emptyMessage, onItemsChange, onCreate, onDelete }: { refreshMasterOptions: () => void; hideRevenue: boolean; items: CreateDemandRequest[]; loading: boolean; editing: boolean; deleting: boolean; executionMode: boolean; deliveryOrganizations: Array<{ code: string; name: string }>; teamRoles: Option[]; refreshDemandOptions: (type: 'team' | 'additional') => void; workItems: WorkPackageDemandDetailsResponse['workItems']; emptyMessage: string; onItemsChange: (items: CreateDemandRequest[]) => void; onCreate: () => void; onDelete: (items: CreateDemandRequest[]) => void }) {
+function GroupedTeamSection({ hideRevenue, items, loading, editing, deleting, executionMode, deliveryOrganizations, teamRoles, refreshDemandOptions, refreshMasterOptions, workItems, emptyMessage, onItemsChange, onCreate, onDelete }: { refreshMasterOptions: () => void; hideRevenue: boolean; items: CreateDemandRequest[]; loading: boolean; editing: boolean; deleting: boolean; executionMode: boolean; deliveryOrganizations: Array<{ code: string; name: string }>; teamRoles: Option[]; refreshDemandOptions: (type: DemandOptionType) => void; workItems: WorkPackageDemandDetailsResponse['workItems']; emptyMessage: string; onItemsChange: (items: CreateDemandRequest[]) => void; onCreate: () => void; onDelete: (items: CreateDemandRequest[]) => void }) {
   const exchangeRates = useContext(DemandExchangeRates)
   const [selectedResources, setSelectedResources] = useState<{ resources: StaffedResource[]; plannedEffort: number } | null>(null)
   const groups = groupTeamRows(items).map(item => {
@@ -1638,7 +1806,92 @@ function restoreAdditionalResourceRates(item: CreateDemandRequest): CreateDemand
   }
 }
 
-async function loadSavedTeamRevenueRates(demands: CreateDemandRequest[], workPackage: SelectedWorkPackage) {
+// Group the complete payload, not just a role or work item. Keep settlement
+// order aligned with the caller's rows, even when one lookup fails.
+async function distinctCosts(inputs: (Parameters<typeof projectService.getDemandCostRate>[0] | null)[]) {
+  const groups = new Map(inputs.filter(x => x !== null).map(x => [JSON.stringify(x), x] as const))
+  const values = await limitedMap([...groups.values()], async payload =>
+    (await Promise.allSettled([projectService.getDemandCostRate(payload)]))[0], undefined, 'detail')
+  const byKey = new Map([...groups.keys()].map((key, i) => [key, values[i]]))
+  return inputs.map(x => x ? byKey.get(JSON.stringify(x))! : { status: 'fulfilled' as const, value: null })
+}
+
+type Difference = { field: string; expected: unknown; actual: unknown }
+type DemandRows = Record<DemandType, CreateDemandRequest[]>
+
+function sapNumberEqual(a: unknown, b: unknown, decimals: number) {
+  const missing = (value: unknown) => value == null || String(value).trim() === ''
+  if (missing(a) || missing(b)) return missing(a) && missing(b)
+  const quantize = (n: number) => Math.sign(n) * Math.round((Math.abs(n) + Number.EPSILON * Math.abs(n)) * 10 ** decimals)
+  return Number.isFinite(Number(a)) && Number.isFinite(Number(b)) && quantize(Number(a)) === quantize(Number(b))
+}
+
+function demandKey(row: CreateDemandRequest) {
+  return JSON.stringify([row.type, row.resourceId || row.roleName, row.deliveryServiceOrg, row.workitem]
+    .map(value => String(value ?? '').trim()))
+}
+
+// SAP can split a logical demand over monthly lines. Compare only touched
+// SAP keys and the totals they contribute, without mixing currencies or units.
+function demandDifferences(expected: DemandRows, actual: DemandRows, touched: Set<string>) {
+  const differences: Difference[] = []
+  const index = (rows: DemandRows) => {
+    const groups = new Map<string, CreateDemandRequest[]>()
+    for (const row of Object.values(rows).flat()) {
+      const key = demandKey(row)
+      if (!touched.has(key)) continue
+      if (!groups.has(key)) groups.set(key, [])
+      groups.get(key)!.push(row)
+    }
+    return groups
+  }
+  const before = index(expected), after = index(actual)
+  for (const key of touched) {
+    const want = before.get(key) || [], got = after.get(key) || []
+    if (!want.length || !got.length) {
+      if (want.length !== got.length) differences.push({ field: 'demandPresent', expected: !!want.length, actual: !!got.length })
+      continue
+    }
+    for (const field of ['effort', 'expenseCost', 'expenseRevenue'] as const) {
+      const totals = (rows: CreateDemandRequest[]) => {
+        const sums = new Map<string, number>()
+        for (const row of rows) {
+          const unit = field === 'effort' ? row.unitOfMeasure : field === 'expenseCost' ? row.costCurrency || row.currency : row.revenueCurrency || row.currency
+          const code = (unit || '').trim().toUpperCase()
+          sums.set(code, (sums.get(code) ?? 0) + Number(row[field] ?? 0))
+        }
+        return sums
+      }
+      const left = totals(want), right = totals(got)
+      if ([...left.keys()].sort().join('|') !== [...right.keys()].sort().join('|')) {
+        differences.push({ field: field === 'effort' ? 'unitOfMeasure' : field === 'expenseCost' ? 'costCurrency' : 'revenueCurrency',
+          expected: [...left.keys()], actual: [...right.keys()] })
+        continue
+      }
+      for (const [code, amount] of left) {
+        const digits = field === 'effort' ? 3 : /^[A-Z]{3}$/.test(code)
+          ? new Intl.NumberFormat('en', { style: 'currency', currency: code }).resolvedOptions().maximumFractionDigits ?? 2 : 2
+        if (!sapNumberEqual(amount, right.get(code), digits)) differences.push({ field, expected: amount, actual: right.get(code) })
+      }
+    }
+  }
+  return differences
+}
+
+function verificationWarning(message: string) {
+  return Object.assign(new Error(message), { name: 'SapReadbackWarning' })
+}
+
+async function confirmRead<T extends { differences: Difference[] }>(read: () => Promise<T>) {
+  for (const delay of [0, 250, 500, 1000]) {
+    if (delay) await new Promise(resolve => window.setTimeout(resolve, delay))
+    const result = await read()
+    if (!result.differences.length || delay === 1000) return result
+  }
+  throw new Error('Verification did not run.')
+}
+
+async function loadSavedTeamRevenueRates(demands: CreateDemandRequest[], workPackage: SelectedWorkPackage, onFailure?: () => void) {
   if (!workPackage.customerCode || !demands.some(item => item.type === 'team' && isBillable(item) && item.resourceId && item.deliveryServiceOrg)) return []
   const rows = demands.map(item => ({
     type: item.type,
@@ -1654,23 +1907,27 @@ async function loadSavedTeamRevenueRates(demands: CreateDemandRequest[], workPac
     workPackageEndDate: workPackage.endDate,
     onlyTable507: true,
     rows,
-  }).catch(() => null)
+  }).catch(() => { onFailure?.(); return null })
   return result?.rates.map(rate => rate?.currency && Number.isFinite(rate.rate)
     ? { amount: String(rate.rate), currency: rate.currency }
     : undefined) || []
 }
 
-async function loadStandardCosts(demands: CreateDemandRequest[], workPackage: SelectedWorkPackage) {
-  const standardCosts = new Map<string, ReturnType<typeof projectService.getDemandCostRate>>()
-  return Promise.all(demands.map(async demand => {
-    const item = restoreAdditionalResourceRates(demand)
-    const activityType = item.resourceId
-    const deliveryServiceOrg = item.deliveryServiceOrg
-    if (item.standardCost != null || item.type === 'expense' || !activityType || !deliveryServiceOrg) return item
-    const key = JSON.stringify([activityType, deliveryServiceOrg, item.workitem || ''])
-    let lookup = standardCosts.get(key)
-    if (!lookup) {
-      lookup = projectService.getDemandCostRate({
+async function loadStandardCosts(demands: CreateDemandRequest[], workPackage: SelectedWorkPackage, onFailure?: () => void, opening = false) {
+  // Schedule distinct lookups, so repeated demand rows never occupy multiple slots.
+  const items = demands.map(demand => restoreAdditionalResourceRates(demand))
+  const groups = new Map<string, number[]>()
+  items.forEach((item, index) => {
+    if (item.standardCost != null || item.type === 'expense' || !item.resourceId || !item.deliveryServiceOrg) return
+    const key = JSON.stringify([item.resourceId, item.deliveryServiceOrg, item.workitem || ''])
+    const indices = groups.get(key)
+    if (indices) indices.push(index)
+    else groups.set(key, [index])
+  })
+  await limitedMap([...groups.values()], async indices => {
+    const item = items[indices[0]]
+    if (!item.resourceId || !item.deliveryServiceOrg) return
+    const rate = await projectService.getDemandCostRate({
         includeStandardCost: true,
         projectId: workPackage.projectId,
         workPackageId: workPackage.id,
@@ -1678,15 +1935,13 @@ async function loadStandardCosts(demands: CreateDemandRequest[], workPackage: Se
         workPackageEndDate: workPackage.endDate,
         wbsElementExternalID: workPackage.wbsElementExternalID,
         workItem: item.workitem,
-        activityType,
-        deliveryServiceOrg,
+        activityType: item.resourceId,
+        deliveryServiceOrg: item.deliveryServiceOrg,
         companyCode: workPackage.companyCode,
-      })
-      standardCosts.set(key, lookup)
-    }
-    const rate = await lookup.catch(() => null)
-    return { ...item, standardCost: rate?.standardCost }
-  }))
+      }).catch(() => { onFailure?.(); return null })
+    for (const index of indices) items[index] = { ...items[index], standardCost: rate?.standardCost }
+  }, undefined, opening ? 'openingRates' : 'detail')
+  return items
 }
 
 function retainRateCurrencies(refreshed: CreateDemandRequest[], current: CreateDemandRequest[]) {
@@ -1744,7 +1999,7 @@ const businessUnitOptions = [
   { value: '13', label: 'Zyter' },
 ]
 
-function DemandModal({ hideRevenue, deliveryOrganizationDivisions, type, workPackage, workItems, teamRoles, refreshDemandOptions, refreshMasterOptions, additionalResourceTypes, expenseTypes, onClose, onCreated, onMessage }: { refreshMasterOptions: () => void; hideRevenue: boolean; deliveryOrganizationDivisions: NonNullable<ProjectMasterData['deliveryOrganizationDivisions']>; type: DemandType; workPackage: SelectedWorkPackage | null; workItems: WorkPackageDemandDetailsResponse['workItems']; teamRoles: Option[]; refreshDemandOptions: (type: 'team' | 'additional') => void; additionalResourceTypes: Option[]; expenseTypes: Option[]; onClose: () => void; onCreated: (item: CreateDemandRequest) => Promise<void>; onMessage: (state: DialogState) => void }) {
+function DemandModal({ hideRevenue, deliveryOrganizationDivisions, type, workPackage, workItems, teamRoles, refreshDemandOptions, refreshMasterOptions, additionalResourceTypes, expenseTypes, onClose, onCreated, onMessage }: { refreshMasterOptions: () => void; hideRevenue: boolean; deliveryOrganizationDivisions: NonNullable<ProjectMasterData['deliveryOrganizationDivisions']>; type: DemandType; workPackage: SelectedWorkPackage | null; workItems: WorkPackageDemandDetailsResponse['workItems']; teamRoles: Option[]; refreshDemandOptions: (type: DemandOptionType) => void; additionalResourceTypes: Option[]; expenseTypes: Option[]; onClose: () => void; onCreated: (item: CreateDemandRequest) => Promise<void>; onMessage: (state: DialogState) => void }) {
   const [form, setForm] = useState(blank(type, workPackage)); const set = <K extends keyof CreateDemandRequest>(key: K, value: CreateDemandRequest[K]) => setForm(current => ({ ...current, [key]: value }))
   const [working, setWorking] = useState(false)
   const [division, setDivision] = useState('')
@@ -1790,7 +2045,7 @@ function DemandModal({ hideRevenue, deliveryOrganizationDivisions, type, workPac
     {type === 'team' && <>{businessUnitPicker}<div className="field"><label>Role <span className="required">*</span></label><SearchableTableDropdown value={form.resourceId} onOpen={() => refreshDemandOptions('team')} options={availableTeamRoles.map(role => ({ value: role.code, label: `${role.code} - ${role.name}` }))} placeholder="Select role" searchPlaceholder="Search roles..." emptyMessage="No roles found" onChange={setRole} /></div>{organizationPicker}{workItemPicker}<Input label="Effort" type="number" value={form.effort || ''} onChange={v => set('effort', v)} />
     </>}
     {type === 'additional' && <>{businessUnitPicker}<div className="field"><label>Type <span className="required">*</span></label><SearchableTableDropdown value={form.resourceId} onOpen={() => refreshDemandOptions('additional')} options={additionalResourceTypes.map(resourceType => ({ value: resourceType.code, label: `${resourceType.code} - ${resourceType.name}` }))} placeholder="Select type" searchPlaceholder="Search types..." emptyMessage="No resource types found" onChange={setAdditionalResourceType} /></div>{organizationPicker}{workItemPicker}<Input label="Quantity" type="number" value={form.effort || ''} onChange={v => set('effort', v)} /></>}
-    {type === 'expense' && <><div className="field"><label>Expense Type <span className="required">*</span></label><SearchableTableDropdown value={form.resourceId} onOpen={refreshMasterOptions} options={expenseTypes.map(expenseType => ({ value: expenseType.code, label: `${expenseType.code} - ${expenseType.name}` }))} placeholder="Select expense type" searchPlaceholder="Search expense types..." emptyMessage="No expense types found" onChange={setExpenseType} /></div><Input label="Cost" type="number" value={form.expenseCost || ''} onChange={v => set('expenseCost', v)} />{!hideRevenue && <Input label="Revenue" type="number" value={form.expenseRevenue || ''} onChange={v => set('expenseRevenue', v)} />}{!hideRevenue && <div className="field"><label>Billing Control Category <span className="required">*</span></label><select value={form.billingControlCategory || 'Billable'} onChange={event => set('billingControlCategory', event.target.value)}><option value="Billable">Billable</option><option value="Non-Billable">Non-Billable</option></select></div>}</>}
+    {type === 'expense' && <><div className="field"><label>Expense Type <span className="required">*</span></label><SearchableTableDropdown value={form.resourceId} onOpen={() => refreshDemandOptions("expense")} options={expenseTypes.map(expenseType => ({ value: expenseType.code, label: `${expenseType.code} - ${expenseType.name}` }))} placeholder="Select expense type" searchPlaceholder="Search expense types..." emptyMessage="No expense types found" onChange={setExpenseType} /></div><Input label="Cost" type="number" value={form.expenseCost || ''} onChange={v => set('expenseCost', v)} />{!hideRevenue && <Input label="Revenue" type="number" value={form.expenseRevenue || ''} onChange={v => set('expenseRevenue', v)} />}{!hideRevenue && <div className="field"><label>Billing Control Category <span className="required">*</span></label><select value={form.billingControlCategory || 'Billable'} onChange={event => set('billingControlCategory', event.target.value)}><option value="Billable">Billable</option><option value="Non-Billable">Non-Billable</option></select></div>}</>}
     </div><div className="form-actions">{working && <div className="sap-detail-loading" role="status" aria-live="polite"><span className="sap-loading-dots" aria-hidden="true"><i /><i /><i /></span><span>Fetching demand rates from SAP...</span></div>}<button className="secondary" type="button" onClick={onClose} disabled={working}>Cancel</button><button className="primary" type="button" onClick={save} disabled={working}>{working ? 'Adding...' : 'Add'}</button></div></div></div>
 }
 

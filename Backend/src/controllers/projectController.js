@@ -1,5 +1,7 @@
 import { sapProjectIntegration } from '../integrations/sapProjectIntegration.js'
 import {
+	invalidateOverview,
+	readWorkItemCatalog,
 	createWorkPackage,
 	createWorkPackagesBatch,
 	deleteWorkPackage,
@@ -10,6 +12,7 @@ import {
 	createDemand,
 	createDemandsBatch,
 	getDemandCostRate,
+	confirmedRateMiss,
 	saveDemandCostRate,
 	getDemandRevenueRates,
 	saveDemandRevenueRate,
@@ -34,6 +37,8 @@ import {
 	getDemandOptions,
 	getWorkforceDirectory,
 	getProjectWorkspace,
+	getWorkspaceContext,
+	catalogGeneration,
 	getRecentProjects,
 	getWorkPackageDemandDetails,
 	updateProjectStage,
@@ -49,7 +54,7 @@ import {
 	validateWorkPackageCreateRequest,
 	validateDemandCreateRequest,
 } from '../validators/projectValidator.js'
-import { actOnApproval, getApprovalInbox, getApprovalProject } from '../services/approvalService.js'
+import { actOnApproval, getApprovalInbox, getApprovalProject, invalidateInboxReads } from '../services/approvalService.js'
 
 function logDetailedError(context, error) {
 	console.error(`[${context}]`, error?.message || error)
@@ -68,20 +73,47 @@ function logDetailedError(context, error) {
 	}
 }
 
+const configuredMaxJsonBodyBytes = Number(process.env.MAX_JSON_BODY_BYTES || 10 * 1024 * 1024)
+const MAX_JSON_BODY_BYTES = Number.isFinite(configuredMaxJsonBodyBytes) && configuredMaxJsonBodyBytes >= 1024
+	? Math.floor(configuredMaxJsonBodyBytes)
+	: 10 * 1024 * 1024
+
 function readJsonBody(request) {
 	return new Promise((resolve, reject) => {
-		let body = ''
+		const chunks = []
+		let bytesRead = 0
+		let rejected = false
+		const rejectTooLarge = () => {
+			if (rejected) return
+			rejected = true
+			request.bodyErrorStatus = 413
+			const error = new Error('JSON request body exceeds the configured limit.')
+			error.code = 'payload-too-large'
+			error.status = 413
+			reject(error)
+			request.resume()
+		}
+		request.on('error', error => { if (!rejected) reject(error) })
+		const contentLength = Number(request.headers?.['content-length'])
+		if (Number.isFinite(contentLength) && contentLength > MAX_JSON_BODY_BYTES) {
+			rejectTooLarge()
+			return
+		}
 		request.on('data', chunk => {
-			body += chunk
+			bytesRead += chunk.length
+			if (bytesRead > MAX_JSON_BODY_BYTES) return rejectTooLarge()
+			chunks.push(chunk)
 		})
 		request.on('end', () => {
+			if (rejected) return
 			try {
-				resolve(JSON.parse(body || '{}'))
+				const value = JSON.parse(Buffer.concat(chunks, bytesRead).toString('utf8') || '{}')
+				request.writeProject = value?.projectId || value?.original?.projectId || value?.project?.id
+				resolve(value)
 			} catch {
 				reject(new Error('invalid-json'))
 			}
 		})
-		request.on('error', reject)
 	})
 }
 
@@ -121,8 +153,8 @@ function sendValidationError(response, send, validation) {
 
 export async function getProjectDemandOptions(requestUrl, response, send) {
 	const type = requestUrl.searchParams.get('type')
-	if (type !== 'team' && type !== 'additional') {
-		return send(response, 400, { message: 'Choose team or additional demand options.' })
+	if (!['team', 'additional', 'expense', 'service'].includes(type)) {
+		return send(response, 400, { message: 'Choose a valid demand option type.' })
 	}
 	try {
 		const options = await getDemandOptions(type)
@@ -203,11 +235,77 @@ export async function getProjectWorkforce(requestUrl, response, send) {
 	}
 }
 
+const pendingDetails = new Map()
+function shareDetails(key, load) {
+	if (!pendingDetails.has(key)) {
+		const pending = load().finally(() => {
+			if (pendingDetails.get(key) === pending) pendingDetails.delete(key)
+		})
+		pendingDetails.set(key, pending)
+	}
+	return pendingDetails.get(key)
+}
+
+export function invalidatePendingDetails(projectId, projectOnly = false) {
+	if (projectId === undefined) pendingDetails.clear()
+	else if (projectId) for (const key of pendingDetails.keys()) {
+		const args = JSON.parse(key)
+		const id = Array.isArray(args) ? (args[0] === 'budget' && typeof args[1] === 'string' ? args[1] : args[0]) : args.projectId
+		if (String(id).toUpperCase() === projectId.toUpperCase()) pendingDetails.delete(key)
+	}
+	invalidateInboxReads()
+	invalidateOverview(projectId, projectOnly)
+}
+
+// One shared catalog per group. Preserve the single-package response and row order.
+export async function readBudgetGroup(request, response, send) {
+	let body
+	try { body = await readJsonBody(request) }
+	catch { return send(response, 400, { message: 'Invalid budget read payload.' }) }
+	const { projectId, packages } = body || {}
+	if (typeof projectId !== 'string' || !projectId.trim() || projectId.length > 80 ||
+		!Array.isArray(packages) || !packages.length || packages.length > 10 ||
+		!packages.every(p => typeof p?.id === 'string' && p.id.trim() && p.id.length <= 100 &&
+			typeof p.name === 'string' && p.name.trim() && p.name.length <= 512 &&
+			typeof p.type === 'string' && p.type.length <= 40)) {
+		return send(response, 400, { message: 'Expected 1–10 work packages.' })
+	}
+	const key = JSON.stringify(['budget', projectId, catalogGeneration, packages.map(p => [p.id, p.name, p.type])])
+	try {
+		const rows = await shareDetails(key, async () => {
+			const [catalog, grouped] = await Promise.all([
+				readWorkItemCatalog(),
+				sapProjectIntegration.getBudgetRows(packages),
+			])
+			const result = []
+			for (const p of packages) {
+				const details = { projectId, workPackageId: p.id, workPackageName: p.name, workPackageType: p.type }
+				result.push(await getWorkPackageDemandDetails(details, catalog, grouped).catch(() => null))
+			}
+			return result
+		})
+		return send(response, 200, { rows })
+	} catch {
+		return send(response, 503, { message: 'Budget catalog unavailable.' })
+	}
+}
+
 export async function getProjectWorkspaceDetails(requestUrl, response, send) {
 	try {
 		const projectId = requestUrl.searchParams.get('projectId') || ''
 		if (!projectId.trim()) return send(response, 400, { message: 'Project ID is required.' })
-		return send(response, 200, await getProjectWorkspace(projectId.trim()))
+		const id = projectId.trim()
+		const fresh = requestUrl.searchParams.get('refresh') === 'true'
+		const context = requestUrl.searchParams.get('context')
+		const core = context === 'core'
+		const read = key => shareDetails(JSON.stringify([key, fresh, core ? 'core' : context === '1']), () =>
+			core || context === '1' ? getWorkspaceContext(key, !fresh, core) : getProjectWorkspace(key, !fresh))
+		const upperId = id.toUpperCase()
+		const workspace = await read(upperId).catch(error => {
+			if (id === upperId || (error?.code !== 'project-not-found' && ![400, 404].includes(error?.status))) throw error
+			return read(id)
+		})
+		return send(response, 200, workspace)
 	} catch (error) {
 		logDetailedError('Project workspace fetch failed', error)
 		return send(response, error?.code === 'project-not-found' ? 404 : 502, { message: error?.message || 'Unable to fetch project details from SAP.' })
@@ -232,7 +330,13 @@ export async function getWorkPackageDetails(requestUrl, response, send) {
 		if (!projectId.trim() || !workPackageId.trim() || !workPackageName.trim()) {
 			return send(response, 400, { message: 'Project ID, Work Package ID, and Work Package Name are required.' })
 		}
-		return send(response, 200, await getWorkPackageDemandDetails({ projectId, workPackageId, workPackageName, workPackageType }))
+		const details = { projectId, workPackageId, workPackageName, workPackageType }
+		const verify = requestUrl.searchParams.get('refresh') === 'true'
+		const read = async () => {
+			const grouped = await sapProjectIntegration.getBudgetRows([{ id: workPackageId, type: workPackageType }])
+			return getWorkPackageDemandDetails(details, undefined, grouped)
+		}
+		return send(response, 200, await (verify ? read() : shareDetails(JSON.stringify({ ...details, catalogGeneration }), read)))
 	} catch (error) {
 		logDetailedError('Work package demand fetch failed', error)
 		return send(response, 502, { message: error?.message || 'Unable to load work package data from SAP.' })
@@ -287,10 +391,11 @@ export async function createProject(request, response, send) {
 			return sendValidationError(response, send, validation)
 		}
 
-		const result = await createProjectAndResponsibilities(payload)
+		const result = await createProjectAndResponsibilities(payload, request.requestId)
 		return send(response, result.status === 'success' ? 201 : 207, result)
 	} catch (error) {
 		logDetailedError('Project creation failed', error)
+		if (error?.status === 503) return send(response, 503, { message: error.message })
 		if (error?.code === 'invalid-json') {
 			return send(response, 400, { message: 'Invalid JSON payload.' })
 		}
@@ -461,6 +566,9 @@ export async function createWorkPackageDemand(request, response, send) {
 		if (!validation.valid) return sendValidationError(response, send, validation)
 		return send(response, 201, await createDemand(payload))
 	} catch (error) {
+		if (error?.details?.status === 400 && /UnitOfMeasure/i.test(error.details.sapResponse || '')) {
+			console.warn(JSON.stringify({ event: 'demand_unit_rejected', requestId: request.requestId, sapStatus: 400 }))
+		}
 		logDetailedError('Demand creation failed', error)
 		return send(response, 502, { message: error?.message || 'Unable to create demand in SAP.' })
 	}
@@ -502,6 +610,11 @@ export async function getWorkPackageDemandCostRate(request, response, send, save
 			return send(response, 400, { message: 'Work package, role, and delivery organization are required.' })
 		}
 		const rate = await (save ? saveDemandCostRate(payload) : getDemandCostRate(payload))
+		if (!save && payload.includeStandardCost && confirmedRateMiss(rate)) response.setHeader('X-CPM-Rate-Miss', 'cost')
+		// A failed optional read falls back to the project rate. Never cache that fallback.
+		if (!save && payload.includeStandardCost && !Object.hasOwn(rate ?? {}, 'standardRate')) {
+			response.setHeader('Cache-Control', 'no-store')
+		}
 		return send(response, 200, {
 			...normalizeDemandCostRate(rate),
 			...(payload.includeStandardCost && !save && { standardCost: normalizeDemandCostRate(rate?.standardRate) }),
@@ -517,6 +630,7 @@ export async function recalculateWorkPackageDemandRevenue(request, response, sen
 		const payload = await readJsonBody(request)
 		if (!payload?.projectId || !Array.isArray(payload?.rows)) return send(response, 400, { message: 'Project ID and demand rows are required.' })
 		const rates = await getDemandRevenueRates(payload)
+		if (payload.onlyTable507 === true && confirmedRateMiss(rates)) response.setHeader('X-CPM-Rate-Miss', 'revenue')
 		return send(response, 200, { rates })
 	} catch (error) {
 		logDetailedError('Demand revenue recalculation failed', error)

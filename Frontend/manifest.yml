@@ -14,7 +14,5 @@ applications:
     env:
       NODE_ENV: production
       NPM_CONFIG_PRODUCTION: "false"
-      VITE_API_PROXY_TARGET: http://localhost:5000
-      VITE_DEMAND_REVENUE_API_PROXY_TARGET: http://localhost:5000
-      # VITE_API_PROXY_TARGET: https://customer-project-backend.cfapps.eu10-005.hana.ondemand.com
-      # VITE_DEMAND_REVENUE_API_PROXY_TARGET: https://customer-project-backend.cfapps.eu10-005.hana.ondemand.com
+      VITE_API_PROXY_TARGET: https://customer-project-backend.cfapps.eu10-005.hana.ondemand.com
+      VITE_DEMAND_REVENUE_API_PROXY_TARGET: https://customer-project-backend.cfapps.eu10-005.hana.ondemand.com

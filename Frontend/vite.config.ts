@@ -39,6 +39,14 @@ export default defineConfig(({ mode }) => {
     },
   },
   plugins: [
+    {
+      name: 'overview-url',
+      transformIndexHtml(html) {
+        const base = (env.VITE_API_BASE_URL ?? '/api').replace(/\/$/, '')
+        const url = base + (base.endsWith('/api') ? '' : '/api') + '/projects/recent?summary=true'
+        return html.replace('"__CPM_SUMMARY_URL__"', () => JSON.stringify(url).replace(/</g, '\\u003c'))
+      },
+    },
     react(),
     babel({ presets: [reactCompilerPreset()] }),
   ],

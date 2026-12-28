@@ -3,6 +3,21 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      if (window.location.pathname === '/' && !window.__cpmSummary) {
+        const url = "__CPM_SUMMARY_URL__"
+        if (!url.startsWith('__CPM_')) {
+          const pending = fetch(url, {
+            headers: { 'Content-Type': 'application/json', 'X-CPM-Prefer-Full': '1' }
+          }).then(response => response.ok ? response : undefined, () => undefined)
+          window.__cpmSummary = { url, pending }
+          const reset = typeof BroadcastChannel === 'function' ? new BroadcastChannel('cpm-read-reset') : null
+          const clear = () => { delete window.__cpmSummary; reset?.close() }
+          if (reset) reset.onmessage = clear
+          window.setTimeout(clear, 10000)
+        }
+      }
+    </script>
     <title>Customer Project Management</title>
   </head>
   <body>

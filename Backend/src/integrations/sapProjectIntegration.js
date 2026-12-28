@@ -40,19 +40,167 @@ import {
 } from '../config/sapEndpoints.js'
 
 const SAP_TIMEOUT_MS = Number(process.env.SAP_TIMEOUT_MS || 30000)
-const SAP_MAX_CONCURRENT_READS = Math.max(1, Number(process.env.SAP_MAX_CONCURRENT_READS || 12))
+const positiveIntegerEnv = (name, fallback, minimum = 1) => {
+	const value = Number(process.env[name])
+	return Number.isFinite(value) && value >= minimum ? Math.floor(value) : fallback
+}
+const SAP_MAX_CONCURRENT_READS = Math.min(24, positiveIntegerEnv('SAP_MAX_CONCURRENT_READS', 12))
+const SAP_MAX_QUEUED_READS = positiveIntegerEnv('SAP_MAX_QUEUED_READS', 4096)
+const SAP_READ_QUEUE_TIMEOUT_MS = positiveIntegerEnv('SAP_READ_QUEUE_TIMEOUT_MS', 60000, 1000)
+const SAP_MAX_CONCURRENT_WRITES = Math.min(8, positiveIntegerEnv('SAP_MAX_CONCURRENT_WRITES', 8))
+const SAP_MAX_QUEUED_WRITES = positiveIntegerEnv('SAP_MAX_QUEUED_WRITES', 512)
+const SAP_WRITE_QUEUE_TIMEOUT_MS = positiveIntegerEnv('SAP_WRITE_QUEUE_TIMEOUT_MS', 60000, 1000)
+const SAP_MAX_QUEUED_WRITE_BYTES = positiveIntegerEnv('SAP_MAX_QUEUED_WRITE_BYTES', 32 * 1024 * 1024)
 const SAP_CSRF_CACHE_TTL_MS = Number(process.env.SAP_CSRF_CACHE_TTL_MS || 5 * 60 * 1000)
 const csrfCache = new Map()
+const pendingProjectIdReads = new Map()
+const lastGeneratedProjectIds = new Map()
 let activeSapReads = 0
 const sapReadWaiters = []
+let activeSapWrites = 0
+let queuedSapWriteBytes = 0
+const sapWriteWaiters = []
+let pendingWorkPackageWorkItems
+export function detachWorkItemRead() { pendingWorkPackageWorkItems = undefined }
+let timingSample = 0
+export async function timeDependency(name, operation, state = 'read') {
+	const started = performance.now()
+	let ok = false
+	try {
+		const result = await operation()
+		ok = true
+		return result
+	} finally {
+		const ms = Math.round(performance.now() - started)
+		if (!ok || ms >= 5 || state === 'read' || ++timingSample % 64 === 0)
+			console.log(JSON.stringify({ event: 'dependency_ms', name, state, ms, ok }))
+	}
+}
+let pendingBusinessPartners
+let businessPartnerRetryAt = 0
+export function masterDataCacheLifetime(ttl) {
+	return businessPartnerRetryAt ? Math.max(0, Math.min(ttl, businessPartnerRetryAt - Date.now())) : ttl
+}
 
-async function withSapReadSlot(operation) {
-	if (activeSapReads >= SAP_MAX_CONCURRENT_READS) await new Promise(resolve => sapReadWaiters.push(resolve))
-	activeSapReads += 1
+// Only actual queued reads contribute to wait time. Keep local queue failures
+// separate from throttling responses received over the wire (including retries).
+function newReadStats() {
+	return { queuedCount: 0, queuePeak: sapReadWaiters.length, waitSumMs: 0, waitMaxMs: 0,
+		queueExpired: 0, sapAttempts: 0, sap429: 0, sap503: 0 }
+}
+let minute = newReadStats(), interval = newReadStats()
+function recordWait(waiter, expired = false) {
+	const elapsed = Math.round(performance.now() - waiter.enqueued)
+	for (const stats of [minute, interval]) {
+		stats.queuedCount++
+		stats.waitSumMs += elapsed
+		stats.waitMaxMs = Math.max(stats.waitMaxMs, elapsed)
+		if (expired) stats.queueExpired++
+	}
+}
+function recordAttempt(status) {
+	for (const stats of [minute, interval]) {
+		stats.sapAttempts++
+		if (status === 429) stats.sap429++
+		if (status === 503) stats.sap503++
+	}
+}
+setInterval(() => {
+	if (interval.sapAttempts || interval.queuedCount || sapReadWaiters.length) {
+		console.log(JSON.stringify({ event: 'sap_window', ...interval, queuedReads: sapReadWaiters.length }))
+	}
+	interval = newReadStats()
+}, 5000).unref()
+
+export function queueMetrics(reset = false) {
+	if (reset) {
+		const stats = minute
+		minute = newReadStats()
+		return { ...queueMetrics(), ...stats, waitAvgMs: stats.queuedCount ? stats.waitSumMs / stats.queuedCount : 0 }
+	}
+	return { activeSapReads, queuedReads: sapReadWaiters.length, activeSapWrites, queuedWrites: sapWriteWaiters.length, queuedSapWriteBytes }
+}
+
+async function withSapWriteSlot(operation, bodyBytes = 0) {
+	if (activeSapWrites < SAP_MAX_CONCURRENT_WRITES) {
+		activeSapWrites += 1
+	} else {
+		if (sapWriteWaiters.length >= SAP_MAX_QUEUED_WRITES || queuedSapWriteBytes + bodyBytes > SAP_MAX_QUEUED_WRITE_BYTES) {
+			const error = new Error('SAP write queue is full; the write was not submitted.')
+			error.code = 'SAP_WRITE_QUEUE_FULL'
+			error.status = 503
+			throw error
+		}
+		await new Promise((resolve, reject) => {
+			const waiter = { resolve, bodyBytes, timer: undefined }
+			waiter.timer = setTimeout(() => {
+				const index = sapWriteWaiters.indexOf(waiter)
+				if (index < 0) return
+				sapWriteWaiters.splice(index, 1)
+				queuedSapWriteBytes -= bodyBytes
+				const error = new Error('Timed out waiting for a SAP write slot; the write was not submitted.')
+				error.code = 'SAP_WRITE_QUEUE_TIMEOUT'
+				error.status = 503
+				reject(error)
+			}, SAP_WRITE_QUEUE_TIMEOUT_MS)
+			waiter.timer.unref?.()
+			queuedSapWriteBytes += bodyBytes
+			sapWriteWaiters.push(waiter)
+		})
+	}
 	try { return await operation() }
 	finally {
-		activeSapReads -= 1
-		sapReadWaiters.shift()?.()
+		const next = sapWriteWaiters.shift()
+		if (next) {
+			clearTimeout(next.timer)
+			queuedSapWriteBytes -= next.bodyBytes
+			next.resolve()
+		} else {
+			activeSapWrites -= 1
+		}
+	}
+}
+
+function acquireSapReadSlot() {
+	if (activeSapReads < SAP_MAX_CONCURRENT_READS) {
+		activeSapReads += 1
+		return Promise.resolve()
+	}
+	if (sapReadWaiters.length >= SAP_MAX_QUEUED_READS) {
+		const error = new Error('SAP read queue is full.')
+		error.code = 'SAP_READ_QUEUE_FULL'
+		error.status = 503
+		return Promise.reject(error)
+	}
+	return new Promise((resolve, reject) => {
+		const waiter = { resolve, reject, timer: undefined, enqueued: performance.now() }
+		waiter.timer = setTimeout(() => {
+			recordWait(waiter, true)
+			const index = sapReadWaiters.indexOf(waiter)
+			if (index >= 0) sapReadWaiters.splice(index, 1)
+			const error = new Error('Timed out waiting for a SAP read slot.')
+			error.code = 'SAP_READ_QUEUE_TIMEOUT'
+			error.status = 503
+			reject(error)
+		}, SAP_READ_QUEUE_TIMEOUT_MS)
+		waiter.timer.unref?.()
+		sapReadWaiters.push(waiter)
+		for (const stats of [minute, interval]) stats.queuePeak = Math.max(stats.queuePeak, sapReadWaiters.length)
+	})
+}
+
+async function withSapReadSlot(operation) {
+	await acquireSapReadSlot()
+	try { return await operation() }
+	finally {
+		const next = sapReadWaiters.shift()
+		if (next) {
+			recordWait(next)
+			clearTimeout(next.timer)
+			next.resolve()
+		} else {
+			activeSapReads -= 1
+		}
 	}
 }
 
@@ -89,14 +237,19 @@ function normalizeODataCollection(payload) {
 	return []
 }
 
-async function fetchAllODataCollection(url) {
+// Keep lookup provenance out of the SAP payload and the public response.
+const confirmedRateReads = new WeakSet()
+export const isConfirmedRateRead = value => confirmedRateReads.has(value)
+
+async function fetchAllODataCollection(url, proof) {
 	const items = []
 	const visited = new Set()
 	let nextUrl = url
 
-	while (nextUrl && !visited.has(nextUrl)) {
+	while (nextUrl) {
+		if (visited.has(nextUrl)) throw new Error('SAP returned a repeated pagination link.')
 		visited.add(nextUrl)
-		const payload = await fetchJson(nextUrl)
+		const payload = await fetchJson(nextUrl, {}, false, proof)
 		items.push(...normalizeODataCollection(payload))
 		const nextLink = payload?.['@odata.nextLink'] || payload?.['odata.nextLink'] || payload?.d?.__next || payload?.__next
 		nextUrl = nextLink ? new URL(nextLink, nextUrl).toString() : ''
@@ -298,21 +451,40 @@ function getCsrfEndpoint(entitySetUrl) {
 	return url.toString()
 }
 
-async function fetchJson(url, options = {}, includeEtag = false) {
+// Limit retry amplification per SAP service without blocking first attempts or writes.
+const readRetryWindows = new Map()
+function reserveReadRetry(url) {
+	const endpoint = new URL(url)
+	const service = endpoint.origin + endpoint.pathname.split('/').slice(0, -1).join('/')
+	const now = Date.now()
+	for (const [key, window] of readRetryWindows) {
+		if (window.until <= now) readRetryWindows.delete(key)
+	}
+	const window = readRetryWindows.get(service) || { until: now + 1000, used: 0 }
+	if (window.used >= Math.min(12, SAP_MAX_CONCURRENT_READS)) return false
+	window.used++
+	readRetryWindows.set(service, window)
+	return true
+}
+
+async function fetchJson(url, options = {}, includeEtag = false, proof) {
 	// Limit bursts sent to SAP. Only repeat idempotent GETs after transient
 	// capacity responses; writes remain untouched to avoid duplicate mutations.
 	const isRead = String(options.method || 'GET').toUpperCase() === 'GET'
 	if (!isRead) return fetchJsonOnce(url, options, includeEtag)
 	for (let attempt = 0; ; attempt += 1) {
-		try { return await withSapReadSlot(() => fetchJsonOnce(url, options, includeEtag)) }
+		try { return await withSapReadSlot(() => fetchJsonOnce(url, options, includeEtag, proof)) }
 		catch (error) {
-			if (attempt >= 1 || ![429, 502, 503, 504].includes(Number(error?.status))) throw error
-			await new Promise(resolve => setTimeout(resolve, Math.min(1500, 300 * (attempt + 1))))
+			if (proof) proof.complete = false
+			if (attempt >= 1 || error?.code !== 'sap-request-failed' || ![429, 502, 503, 504].includes(Number(error?.status))) throw error
+			const wait = Math.max(300, error.retryAfterMs || 0)
+			if (wait > 1500 || !reserveReadRetry(url)) throw error
+			await delay(wait + Math.floor(Math.random() * 150))
 		}
 	}
 }
 
-async function fetchJsonOnce(url, options = {}, includeEtag = false) {
+async function fetchJsonOnce(url, options = {}, includeEtag = false, proof) {
 	const startedAt = Date.now()
 	let status
 	let failureCode
@@ -335,10 +507,29 @@ async function fetchJsonOnce(url, options = {}, includeEtag = false) {
 				message: `SAP request failed (${response.status}): ${details}`,
 			})
 			error.status = response.status
+			const retryAfter = response.headers.get('retry-after')?.trim()
+			if (retryAfter) {
+				error.retryAfterMs = /^\d+$/.test(retryAfter)
+					? Number(retryAfter) * 1000
+					: Math.max(0, Date.parse(retryAfter) - Date.now())
+			}
 			throw error
 		}
 		if (SAP_DEBUG) {
 			console.log(`[SAP] GET ${url} -> ${response.status}`)
+		}
+		if (!includeEtag && new URL(url).pathname.endsWith('/WorkPackageSet')) {
+			const text = await response.text()
+			const payload = JSON.parse(text)
+			console.log(JSON.stringify({ event: 'wp_payload', bytes: Buffer.byteLength(text), rows: normalizeODataCollection(payload).length }))
+			return payload
+		}
+		if (proof) {
+			const data = await response.json()
+			if (status !== 200 || data?.error || data?.['odata.error'] || data?.d?.error ||
+				response.headers.get('sap-message') || response.headers.get('content-range') ||
+				![data?.value, data?.d?.results, data?.d].some(Array.isArray)) proof.complete = false
+			return data
 		}
 		return includeEtag ? { entity: await response.json(), etag: response.headers.get('etag') } : response.json()
 	} catch (error) {
@@ -353,6 +544,7 @@ async function fetchJsonOnce(url, options = {}, includeEtag = false) {
 	} finally {
 		timeout.clear()
 		const durationMs = Date.now() - startedAt
+		if (String(options.method || 'GET').toUpperCase() === 'GET') recordAttempt(status)
 		if (durationMs >= 1000 || (status && status >= 400) || failureCode) {
 			let path = 'unknown'
 			try { path = new URL(url).pathname } catch {}
@@ -361,7 +553,16 @@ async function fetchJsonOnce(url, options = {}, includeEtag = false) {
 	}
 }
 
+const pendingTokens = new Map()
 async function getCsrfToken(endpoint) {
+	const key = String(endpoint)
+	if (!pendingTokens.has(key)) {
+		pendingTokens.set(key, withSapReadSlot(() => loadCsrfToken(key)).finally(() => pendingTokens.delete(key)))
+	}
+	return pendingTokens.get(key)
+}
+
+async function loadCsrfToken(endpoint) {
 	const cached = csrfCache.get(endpoint)
 	if (cached && cached.expiresAt > Date.now()) {
 		return cached.value
@@ -384,6 +585,7 @@ async function getCsrfToken(endpoint) {
 				message: `Unable to fetch SAP CSRF token (${response.status}): ${details}`,
 			})
 		}
+		await response.body?.cancel().catch(() => {})
 		const token = response.headers.get('x-csrf-token') || ''
 		const cookie = extractCookieHeader(response.headers)
 
@@ -407,6 +609,7 @@ async function getCsrfToken(endpoint) {
 			})
 		}
 		const value = { token, cookie }
+		if (csrfCache.size >= 64) csrfCache.delete(csrfCache.keys().next().value)
 		csrfCache.set(endpoint, { value, expiresAt: Date.now() + SAP_CSRF_CACHE_TTL_MS })
 		return value
 	} finally {
@@ -418,10 +621,15 @@ function postToOData(endpoint, payload) {
 	return postODataBody(endpoint, JSON.stringify(payload), { 'Content-Type': 'application/json' })
 }
 
-async function postODataBody(endpoint, body, headers, attempt = 1) {
+function postODataBody(endpoint, body, headers) {
+	const bodyBytes = body == null ? 0 : Buffer.byteLength(body)
+	return withSapWriteSlot(() => postODataBodyInSlot(endpoint, body, headers), bodyBytes)
+}
+
+async function postODataBodyInSlot(endpoint, body, headers, attempt = 1) {
 	const csrfEndpoint = getCsrfEndpoint(endpoint)
 	const csrf = await getCsrfToken(csrfEndpoint)
-	const timeout = createTimeoutController(SAP_TIMEOUT_MS)
+	// A dispatched mutation must settle without a client abort.
 	try {
 		const response = await fetch(endpoint, {
 			method: 'POST',
@@ -431,22 +639,12 @@ async function postODataBody(endpoint, body, headers, attempt = 1) {
 				Cookie: csrf.cookie,
 			}),
 			body,
-			signal: timeout.signal,
+			redirect: 'error',
 		})
 
 		if (!response.ok) {
 			const details = await parseError(response)
-			if (
-				response.status === 403 &&
-				/csrf/i.test(details) &&
-				attempt < 2
-			) {
-				csrfCache.delete(csrfEndpoint)
-				if (SAP_DEBUG) {
-					console.warn(`[SAP] CSRF validation failed for ${endpoint}, retrying once.`)
-				}
-				return postODataBody(endpoint, body, headers, attempt + 1)
-			}
+			if (response.status === 403 && /csrf/i.test(details)) csrfCache.delete(String(csrfEndpoint))
 
 			throw makeSapError({
 				method: 'POST',
@@ -475,12 +673,14 @@ async function postODataBody(endpoint, body, headers, attempt = 1) {
 			throw timeoutError
 		}
 		throw error
-	} finally {
-		timeout.clear()
 	}
 }
 
-async function patchToOData(endpoint, payload, attempt = 1, etagMode = false) {
+function patchToOData(endpoint, payload, attempt = 1, etagMode = false) {
+	return withSapWriteSlot(() => patchToODataInSlot(endpoint, payload, attempt, etagMode), Buffer.byteLength(JSON.stringify(payload) ?? ""))
+}
+
+async function patchToODataInSlot(endpoint, payload, attempt = 1, etagMode = false) {
 	const csrfEndpoint = getCsrfEndpoint(endpoint)
 	const csrf = await getCsrfToken(csrfEndpoint)
 	let ifMatch = '*'
@@ -491,8 +691,8 @@ async function patchToOData(endpoint, payload, attempt = 1, etagMode = false) {
 		if (!ifMatch && etagMode === 'required') throw new Error('SAP did not return an ETag for the pricing condition record.')
 		ifMatch ||= '*'
 	}
-	const timeout = createTimeoutController(SAP_TIMEOUT_MS)
-	try {
+	// A dispatched mutation must settle without a client abort.
+	{
 		const response = await fetch(endpoint, {
 			method: 'PATCH',
 			headers: buildHeaders({
@@ -502,46 +702,37 @@ async function patchToOData(endpoint, payload, attempt = 1, etagMode = false) {
 				'If-Match': ifMatch,
 			}),
 			body: JSON.stringify(payload),
-			signal: timeout.signal,
+			redirect: 'error',
 		})
 		if (!response.ok) {
 			const details = await parseError(response)
-			if (response.status === 403 && /csrf/i.test(details) && attempt < 2) {
-				csrfCache.delete(csrfEndpoint)
-				return patchToOData(endpoint, payload, attempt + 1, etagMode)
-			}
-			if (response.status === 412 && etagMode === true && attempt < 2) {
-				return patchToOData(endpoint, payload, attempt + 1, true)
-			}
+			if (response.status === 403 && /csrf/i.test(details)) csrfCache.delete(String(csrfEndpoint))
 			throw makeSapError({ method: 'PATCH', url: endpoint, status: response.status, details, payload, message: `SAP PATCH failed (${response.status}): ${details}` })
 		}
 		return {}
-	} finally {
-		timeout.clear()
 	}
 }
 
-async function deleteFromOData(endpoint, attempt = 1) {
+function deleteFromOData(endpoint, attempt = 1) {
+	return withSapWriteSlot(() => deleteFromODataInSlot(endpoint, attempt))
+}
+
+async function deleteFromODataInSlot(endpoint, attempt = 1) {
 	const csrfEndpoint = getCsrfEndpoint(endpoint)
 	const csrf = await getCsrfToken(csrfEndpoint)
-	const timeout = createTimeoutController(SAP_TIMEOUT_MS)
-	try {
+	// A dispatched mutation must settle without a client abort.
+	{
 		const response = await fetch(endpoint, {
 			method: 'DELETE',
 			headers: buildHeaders({ 'x-csrf-token': csrf.token, Cookie: csrf.cookie, 'If-Match': '*' }),
-			signal: timeout.signal,
+			redirect: 'error',
 		})
 		if (!response.ok) {
 			const details = await parseError(response)
-			if (response.status === 403 && /csrf/i.test(details) && attempt < 2) {
-				csrfCache.delete(csrfEndpoint)
-				return deleteFromOData(endpoint, attempt + 1)
-			}
+			if (response.status === 403 && /csrf/i.test(details)) csrfCache.delete(String(csrfEndpoint))
 			throw makeSapError({ method: 'DELETE', url: endpoint, status: response.status, details, message: `SAP DELETE failed (${response.status}): ${details}` })
 		}
 		return {}
-	} finally {
-		timeout.clear()
 	}
 }
 
@@ -690,26 +881,26 @@ async function loadProjectIdsByPrefix(prefix) {
 	const query = new URLSearchParams({
 		$select: 'ProjectID',
 		$filter: `startswith(ProjectID,'${safePrefix}')`,
-		$top: '500',
 	})
 
-	const payload = await fetchJson(`${PROJECT_SET_URL}?${query.toString()}`)
-	return normalizeODataCollection(payload)
+	const rows = await fetchAllODataCollection(`${PROJECT_SET_URL}?${query.toString()}`)
+	return rows
 		.map(item => item.ProjectID)
 		.filter(Boolean)
 }
 
-async function loadProjectById(projectId) {
+async function loadProjectById(projectId, expectedName) {
 	const safeProjectId = toSafeODataString(projectId)
 	const query = new URLSearchParams({
-		$select: 'ProjectID',
+		$select: expectedName ? 'ProjectID,ProjectName' : 'ProjectID',
 		$filter: `ProjectID eq '${safeProjectId}'`,
 		$top: '1',
 	})
 
 	const payload = await fetchJson(`${PROJECT_SET_URL}?${query.toString()}`)
 	const rows = normalizeODataCollection(payload)
-	return rows.find(item => item?.ProjectID === projectId) || null
+	return rows.find(item => item?.ProjectID === projectId &&
+		(!expectedName || String(item.ProjectName || '').trim() === expectedName.trim())) || null
 }
 
 async function loadProjectDetailsById(projectId) {
@@ -785,23 +976,171 @@ export function findBillingInstructionsText(texts, salesOrderItem) {
 	return matches.find(text => text.Language === BILLING_INSTRUCTIONS_LANGUAGE) ?? matches[0]
 }
 
+// A group is only usable when SAP returned the entire page with unambiguous keys.
+// Otherwise keep the original per-package query, including its limits and error handling.
+function budgetUrl(endpoint, key, ids, limit, suffix) {
+	const conditions = ids.map(id => key + " eq '" + toSafeODataString(id) + "'")
+	const query = new URLSearchParams({
+		$filter: '(' + conditions.join(' or ') + ')' + suffix,
+		$format: 'json',
+		$top: String(limit),
+	})
+	return endpoint + '?' + query.toString()
+}
+
+async function fetchBudgetRows(url, key, ids, limit) {
+	const data = await fetchJson(url)
+	if (data?.d?.__next || data?.__next || data?.['@odata.nextLink'] || data?.['odata.nextLink']) return undefined
+	if (![data?.value, data?.d?.results, data?.d].some(Array.isArray)) return undefined
+	const rows = normalizeODataCollection(data)
+	if (rows.length >= limit) return undefined
+	const result = new Map(ids.map(id => [id, []]))
+	for (const row of rows) {
+		const bucket = result.get(row?.[key])
+		if (!bucket) return undefined
+		bucket.push(row)
+	}
+	return result
+}
+
+// Combine only reads waiting to start. Once dispatched, later requests get fresh data.
+const pendingBudgetGroups = new Map()
+
+function readBudgetRows(endpoint, key, ids, limit, suffix = '') {
+	if (!ids.length || ids.length > 10) return undefined
+	const signature = JSON.stringify([endpoint, key, limit, suffix])
+	const urlFor = keys => budgetUrl(endpoint, key, keys, limit, suffix)
+	let batch = pendingBudgetGroups.get(signature)
+	if (batch) {
+		const combined = [...new Set([...batch.ids, ...ids])]
+		if (combined.length > 32 || urlFor(combined).length > 1900) {
+			batch.flush()
+			batch = undefined
+		} else batch.ids = combined
+	}
+	if (!batch) {
+		if (urlFor(ids).length > 1900) return undefined
+		batch = { ids, jobs: [] }
+		pendingBudgetGroups.set(signature, batch)
+		batch.flush = async () => {
+			clearTimeout(batch.timer)
+			pendingBudgetGroups.delete(signature)
+			const keys = batch.ids
+			let result
+			try {
+				if (keys.length > 1) result = await fetchBudgetRows(urlFor(keys), key, keys, limit)
+			} catch {
+				// Unavailable or unsupported group reads use the original per-package path.
+			}
+			for (const job of batch.jobs) {
+				job.resolve(result && new Map(job.ids.map(id => [id, result.get(id)])))
+			}
+		}
+		batch.timer = setTimeout(batch.flush, 6)
+	}
+	return new Promise(resolve => {
+		batch.jobs.push({ ids, resolve })
+		if (batch.ids.length === 32 || batch.jobs.length >= 32) batch.flush()
+	})
+}
+
+// Only opt-in, read-only callers share snapshots. Writes detach pending loads.
+const snapshots = new Map(), loading = new Map()
+const limit = 6 * 1024 * 1024
+let retained = 0
+let workforceRowsInFlight
+export function clearProjectReads(projectId) {
+	if (projectId) {
+		for (const key of new Set([...snapshots.keys(), ...loading.keys()])) {
+			if (key.slice(key.indexOf(':') + 1).toUpperCase() !== projectId.toUpperCase()) continue
+			retained -= snapshots.get(key)?.size || 0
+			snapshots.delete(key)
+			loading.delete(key)
+		}
+		return
+	}
+	snapshots.clear()
+	loading.clear()
+	retained = 0
+}
+export async function cachedProjectRead(key, load, complete = () => true) {
+	const hit = snapshots.get(key)
+	if (hit) {
+		snapshots.delete(key)
+		if (hit.until > Date.now()) {
+			snapshots.set(key, hit)
+			return hit.value
+		}
+		retained -= hit.size
+	}
+	if (loading.has(key)) return loading.get(key)
+	const job = Promise.resolve().then(load).then(value => {
+		if (loading.get(key) !== job || !value || !complete(value)) return value
+		// Measure the serialized snapshot including its key. Do not retain both
+		// the large raw SAP collection and the assembled workspace indefinitely.
+		const size = Buffer.byteLength(JSON.stringify(value)) + Buffer.byteLength(key)
+		const now = Date.now()
+		for (const [id, entry] of snapshots) {
+			if (entry.until <= now) {
+				snapshots.delete(id)
+				retained -= entry.size
+			}
+		}
+		if (size <= limit) {
+			while (snapshots.size >= 64 || retained + size > limit) {
+				const [old, entry] = snapshots.entries().next().value
+				snapshots.delete(old)
+				retained -= entry.size
+			}
+			snapshots.set(key, { value, size, until: now + (key.startsWith('wp:') ? 15000 : 20000) })
+			retained += size
+		}
+		return value
+	}).finally(() => { if (loading.get(key) === job) loading.delete(key) })
+	loading.set(key, job)
+	return job
+}
+
 export const sapProjectIntegration = {
+	async getBudgetRows(packages) {
+		const ids = [...new Set(packages.map(item => item.id))]
+		const services = [...new Set(packages.filter(item =>
+			['U', 'SERVICE'].includes(String(item.type || '').trim().toUpperCase())).map(item => item.id))]
+		const [demands, staffing, service] = await Promise.allSettled([
+			readBudgetRows(WORK_PACKAGE_ROLE_TYPES_URL, 'WorkPackage', ids, 500,
+				" and (EngagementProjectResourceType eq '0ACT' or EngagementProjectResourceType eq '0ADL' or EngagementProjectResourceType eq '0EXP')"),
+			readBudgetRows(STAFFING_DATA_SET_URL, 'WorkPackageID', ids, 1000),
+			readBudgetRows(WORK_PACKAGE_SERVICES_URL, 'WorkPackage', services, 1000),
+		])
+		return { demands: demands.value, staffing: staffing.value, service: service.value }
+	},
+
 	async generateProjectId(prefix = PROJECT_ID_PREFIX) {
 		const cleanPrefix = String(prefix || '').trim() || 'DEV'
+		const key = cleanPrefix.toUpperCase()
 
 		try {
-			const existingIds = await loadProjectIdsByPrefix(cleanPrefix)
-			return buildNextProjectId(existingIds, cleanPrefix)
+			let pending = pendingProjectIdReads.get(key)
+			if (!pending) {
+				pending = loadProjectIdsByPrefix(cleanPrefix).finally(() => pendingProjectIdReads.delete(key))
+				pendingProjectIdReads.set(key, pending)
+			}
+			const existingIds = await pending
+			// Reserve synchronously after the shared read so concurrent requests in
+			// this process cannot receive the same generated ID.
+			const id = buildNextProjectId([...existingIds, lastGeneratedProjectIds.get(key)], cleanPrefix)
+			lastGeneratedProjectIds.set(key, id)
+			return id
 		} catch (error) {
+			if (error?.status === 503) throw error
 			if (SAP_DEBUG) {
 				console.warn(`[SAP] Unable to generate ProjectID from SAP list: ${error?.message || error}`)
 			}
-			const stamp = Date.now().toString().slice(-6)
-			return `${cleanPrefix}${stamp}`
+			throw new Error('Unable to verify the next ProjectID with SAP. Please retry when SAP is available.', { cause: error })
 		}
 	},
 
-	async waitForProjectAvailability(projectId) {
+	async waitForProjectAvailability(projectId, expectedName) {
 		const attempts =
 			Number.isFinite(SAP_PROJECT_READY_RETRY_ATTEMPTS) && SAP_PROJECT_READY_RETRY_ATTEMPTS > 0
 				? SAP_PROJECT_READY_RETRY_ATTEMPTS
@@ -809,8 +1148,13 @@ export const sapProjectIntegration = {
 
 		for (let attempt = 1; attempt <= attempts; attempt += 1) {
 			try {
-				const found = await loadProjectById(projectId)
-				if (found) return { ok: true }
+				let found = await loadProjectById(projectId)
+				// SAP can echo the submitted spelling but persist an uppercase key.
+				// Only use the alternate key after confirming the saved name too.
+				if (!found && expectedName && /[a-z]/.test(projectId)) {
+					found = await loadProjectById(projectId.toUpperCase(), expectedName)
+				}
+				if (found) return { ok: true, projectId: found.ProjectID, attempts: attempt }
 			} catch (error) {
 				if (SAP_DEBUG) {
 					console.warn(
@@ -998,12 +1342,13 @@ export const sapProjectIntegration = {
 	},
 
 	async getDemandCostOrganization(deliveryServiceOrg) {
+		const proof = { complete: true }
 		const organizationFilter = `ProjectServiceOrganization eq '${toSafeODataString(deliveryServiceOrg)}'`
 		const orgQuery = new URLSearchParams({ $filter: organizationFilter, $top: '1' })
 		const costCenterQuery = new URLSearchParams({ $filter: organizationFilter })
 		const [orgPayload, orgCostCenters] = await Promise.all([
-			fetchJson(`${SERVICE_ORGANIZATION_URL}?${orgQuery.toString()}`),
-			fetchAllODataCollection(`${SERVICE_ORGANIZATION_COST_CENTER_URL}?${costCenterQuery.toString()}`),
+			fetchJson(`${SERVICE_ORGANIZATION_URL}?${orgQuery.toString()}`, {}, false, proof),
+			fetchAllODataCollection(`${SERVICE_ORGANIZATION_COST_CENTER_URL}?${costCenterQuery.toString()}`, proof),
 		])
 		const organization = normalizeODataCollection(orgPayload)[0]
 		const sourceCompanyCode = String(organization?.ProjSrvcOrgCompanyCode || '').trim()
@@ -1012,10 +1357,12 @@ export const sapProjectIntegration = {
 			String(row.ProjSrvcOrgIsMainCostCenter || '').trim().toUpperCase() === 'X' || isSapTrue(row.ProjSrvcOrgIsMainCostCenter),
 		)
 		const costCenter = String((mainCostCenter || mappedCostCenters[0])?.ProjSrvcOrgCostCenter || '').trim()
-		return { sourceCompanyCode, costCenter, controllingArea: String(organization?.ProjSrvcOrgControllingArea || '').trim() }
+		const result = { sourceCompanyCode, costCenter, controllingArea: String(organization?.ProjSrvcOrgControllingArea || '').trim() }
+		if (proof.complete && sourceCompanyCode && costCenter) confirmedRateReads.add(result)
+		return result
 	},
 
-	async getDemandCostRate({ workPackageId, workPackageStartDate, workPackageEndDate, wbsElementExternalID, workItem, activityType, deliveryServiceOrg, companyCode, intercompanyOnly = false }, organization, workPackageOnly = false, standardOnly = false) {
+	async getDemandCostRate({ workPackageId, workPackageStartDate, workPackageEndDate, wbsElementExternalID, workItem, activityType, deliveryServiceOrg, companyCode, intercompanyOnly = false }, organization, workPackageOnly = false, standardOnly = false, reads = new Map()) {
 		const start = v3FiscalPeriod(workPackageStartDate)
 		const end = v3FiscalPeriod(workPackageEndDate)
 		if (!(start <= end)) return null
@@ -1046,7 +1393,13 @@ export const sapProjectIntegration = {
 			const filter = fields.filter(([, value]) => value)
 				.map(([field, value]) => `${field} eq '${toSafeODataString(value)}'`).join(' and ')
 			const query = new URLSearchParams({ $filter: filter, $format: 'json' })
-			const rates = await fetchAllODataCollection(`${SERVICE_COST_RATE_URL}?${query.toString()}`)
+			const url = `${SERVICE_COST_RATE_URL}?${query.toString()}`
+			if (!reads.has(url)) reads.set(url, fetchAllODataCollection(url, reads.proof))
+			const rates = await reads.get(url)
+			if (reads.proof && rates.some(row => !row?.CompanyCode || !row.CostCenter || !row.ActivityType ||
+				!Number.isFinite(costRateFiscalPeriod(row.ValidityStartFiscalYear, row.ValidityStartFiscalPeriod)) ||
+				!Number.isFinite(costRateFiscalPeriod(row.ValidityEndFiscalYear, row.ValidityEndFiscalPeriod)) ||
+				![row.CostRateTotalAmount, row.CostRateFixedAmount, row.CostRateVarblAmount].some(v => v != null && String(v).trim() && Number.isFinite(Number(v))))) reads.proof.complete = false
 			const rate = rates.find(row => {
 				const amount = row.CostRateTotalAmount ?? row.CostRateFixedAmount ?? row.CostRateVarblAmount
 				return fields.every(([field, value]) => String(row[field] ?? '').trim() === value) &&
@@ -1056,6 +1409,7 @@ export const sapProjectIntegration = {
 			})
 			if (rate) return rate
 		}
+		if (reads.proof) reads.proof.exhausted++
 		return null
 	},
 
@@ -1173,11 +1527,14 @@ export const sapProjectIntegration = {
 
 	async getDemandRevenueRates({ projectId, customer, salesOrganization, workPackageStartDate, workPackageEndDate, rows = [] }, onlyTable507 = false) {
 		const materialKeys = [...new Set(rows.map(row => String(row.material || '').trim()).filter(Boolean))]
+		const proof = onlyTable507 ? { complete: Boolean(projectId && customer && materialKeys.length) } : undefined
 		const validityByMaterial = new Map()
 		await Promise.all(materialKeys.flatMap(material => (onlyTable507 ? ['PSP0'] : ['PCP0', 'PSP0']).map(async conditionType => {
 			const filter = `ConditionType eq '${conditionType}' and Material eq '${toSafeODataString(material)}'`
 			const query = new URLSearchParams({ $filter: filter, $format: 'json' })
-			const records = await fetchAllODataCollection(`${PRICING_CONDITION_VALIDITY_URL}?${query.toString()}`)
+			const records = await fetchAllODataCollection(`${PRICING_CONDITION_VALIDITY_URL}?${query.toString()}`, proof)
+			if (proof && records.some(row => !row?.ConditionRecord || !normalizeSapDate(row.ConditionValidityStartDate) ||
+				!normalizeSapDate(row.ConditionValidityEndDate))) proof.complete = false
 			validityByMaterial.set(`${conditionType}:${material}`, records)
 		})))
 
@@ -1186,6 +1543,8 @@ export const sapProjectIntegration = {
 			if (!material || row.billable === false) return null
 			const packageStart = normalizeWorkPackageDate(row.workPackageStartDate ?? workPackageStartDate)
 			const packageEnd = normalizeWorkPackageDate(row.workPackageEndDate ?? workPackageEndDate)
+			if (proof && (!packageStart || !packageEnd || packageStart > packageEnd ||
+				!String(row.deliveryServiceOrg || '').trim() || !String(row.workPackage || '').trim())) proof.complete = false
 			if (!packageStart || !packageEnd || packageStart > packageEnd) return null
 			const org = String(row.deliveryServiceOrg || '').trim()
 			const workItem = String(row.workItem || '').trim()
@@ -1258,7 +1617,7 @@ export const sapProjectIntegration = {
 				detailsForRecord.sort((left, right) => Number(left.ConditionSequentialNumber || 0) - Number(right.ConditionSequentialNumber || 0))
 			}
 		}
-		return matches.map((rowCandidates, rowIndex) => {
+		const results = matches.map((rowCandidates, rowIndex) => {
 			for (const match of rowCandidates || []) {
 				const detailKey = `${match.conditionType}:${match.conditionTable}:${match.conditionRecord}`
 				const detail = detailsByRecord.get(detailKey)?.[0]
@@ -1287,6 +1646,9 @@ export const sapProjectIntegration = {
 			}
 			return null
 		})
+		// A matched validity record with a missing detail is ambiguous.
+		if (proof?.complete && !conditionRecordsByType.size && results.every(row => row === null)) confirmedRateReads.add(results)
+		return results
 	},
 
 	async saveDemandRevenueRate({ material, deliveryServiceOrg, customer, workPackage, workPackageStartDate, workPackageEndDate, rate, currency, unit, perUnit = false }) {
@@ -1605,14 +1967,40 @@ export const sapProjectIntegration = {
 	},
 
 	async getBusinessPartners() {
-		const rows = await fetchAllODataCollection(BUSINESS_PARTNER_URL)
-		return rows
-			.map(mapBusinessPartner)
-			.filter(item => item.id)
+		if (Date.now() < businessPartnerRetryAt) return []
+		const started = performance.now()
+		pendingBusinessPartners ??= fetchAllODataCollection(BUSINESS_PARTNER_URL)
+			.then(rows => rows.map(mapBusinessPartner).filter(item => item.id))
+			.then(partners => {
+				businessPartnerRetryAt = 0
+				return partners
+			})
+			.catch(error => {
+				if (error?.status === 403) {
+					const message = String(error.details?.sapResponse || '')
+					const reason = /blocked by (SAP )?UCON/i.test(message) ? 'ucon'
+						: /not authorized|no authori[sz]ation|insufficient privilege/i.test(message) ? 'authorization'
+						: /communication arrangement/i.test(message) ? 'communication_arrangement' : 'unspecified'
+					console.warn(JSON.stringify({ event: 'business_partner_denied', status: 403, reason, ms: Math.round(performance.now() - started) }))
+					if (reason === 'ucon') {
+						businessPartnerRetryAt = Date.now() + 30 * 60 * 1000
+						return []
+					}
+				}
+				throw error
+			})
+			.finally(() => { pendingBusinessPartners = undefined })
+		return pendingBusinessPartners
 	},
 
 	async getWorkforceDirectory({ includeSbu = false } = {}) {
-		const rows = await fetchAllODataCollection(`${WORKFORCE_ENTITY_URL}?$format=json`)
+		// The SBU and standard views read the same raw rows, then map independently.
+		if (!workforceRowsInFlight) {
+			const pending = fetchAllODataCollection(`${WORKFORCE_ENTITY_URL}?$format=json`)
+				.finally(() => { if (workforceRowsInFlight === pending) workforceRowsInFlight = undefined })
+			workforceRowsInFlight = pending
+		}
+		const rows = await workforceRowsInFlight
 		if (!includeSbu) return rows.map(mapWorkforcePerson).filter(item => item.person)
 
 		const profitCenterByCostCenter = new Map()
@@ -1675,30 +2063,7 @@ export const sapProjectIntegration = {
 	},
 
 	async createProjectRole(rolePayload) {
-		const maxAttempts = Number.isFinite(SAP_ROLE_RETRY_ATTEMPTS) && SAP_ROLE_RETRY_ATTEMPTS > 0
-			? SAP_ROLE_RETRY_ATTEMPTS
-			: 3
-
-		for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-			try {
-				await postToOData(PROJECT_ROLE_SET_URL, rolePayload)
-				return { ok: true }
-			} catch (error) {
-				const shouldRetry = isProjectNotReadyError(error) && attempt < maxAttempts
-				if (!shouldRetry) {
-					throw error
-				}
-
-				if (SAP_DEBUG) {
-					console.warn(
-						`[SAP] Project role retry ${attempt}/${maxAttempts} for ProjectID ${rolePayload.ProjectID}: ${error?.message || error}`,
-					)
-				}
-
-				await delay(SAP_ROLE_RETRY_DELAY_MS)
-			}
-		}
-
+		await postToOData(PROJECT_ROLE_SET_URL, rolePayload)
 		return { ok: true }
 	},
 
@@ -1763,20 +2128,29 @@ export const sapProjectIntegration = {
 		return [...found]
 	},
 
-	async getProjectWorkspace(projectId) {
+	// Overview and full workspace use the same authoritative title fields.
+	projectHeader(project, fallbackId = '') {
+		return {
+			id: project.ProjectID || fallbackId,
+			name: project.ProjectName || project.ProjectDescription || fallbackId,
+		}
+	},
+
+	async getProjectWorkspace(projectId, cacheRead = false) {
 		const [project, packagesResult] = await Promise.all([
-			loadProjectDetailsById(projectId),
-			Promise.allSettled([this.getProjectWorkPackages(projectId)]).then(([result]) => result),
+			timeDependency('ProjectSet', () => loadProjectDetailsById(projectId)),
+			Promise.allSettled([this.getProjectWorkPackages(projectId, cacheRead)]).then(([result]) => result),
 		])
 		if (!project) return null
 		if (packagesResult.status === 'rejected') throw packagesResult.reason
 		return { project, workPackages: packagesResult.value }
 	},
 
-	async getProjectWorkPackages(projectId) {
+	async getProjectWorkPackages(projectId, cacheRead = false) {
+		if (cacheRead) return cachedProjectRead('wp:' + projectId, () => this.getProjectWorkPackages(projectId))
 		const safeProjectId = toSafeODataString(projectId)
-		const query = new URLSearchParams({ $filter: `ProjectID eq '${safeProjectId}'`, $top: '500' })
-		return normalizeODataCollection(await fetchJson(`${WORK_PACKAGE_SET_URL}?${query.toString()}`))
+		const query = new URLSearchParams({ $filter: `ProjectID eq '${safeProjectId}'` })
+		return timeDependency('WorkPackageSet', () => fetchAllODataCollection(`${WORK_PACKAGE_SET_URL}?${query.toString()}`))
 	},
 
 	async waitForDefaultWorkPackage(projectId) {
@@ -1974,45 +2348,45 @@ export const sapProjectIntegration = {
 	},
 
 	async writeProjectBillingBatch(serviceRoot, operations) {
-		if (!operations.length) return { ok: true }
-		const batch = `batch_${crypto.randomUUID()}`
-		const changeset = `changeset_${crypto.randomUUID()}`
-		const body = [
-			`--${batch}`, `Content-Type: multipart/mixed; boundary=${changeset}`, '',
-			...operations.flatMap(({ method, path, body }, index) => [
-				`--${changeset}`, 'Content-Type: application/http', 'Content-Transfer-Encoding: binary', `Content-ID: ${index + 1}`, '',
-				`${method} ${new URL(path.replace(/#/g, '%23').replace(/\?/g, '%3F'), serviceRoot).pathname} HTTP/1.1`,
-				'Accept: application/json',
-				...(body ? ['Content-Type: application/json', '', JSON.stringify(body)] : ['']), '',
-			]),
-			`--${changeset}--`, `--${batch}--`, '',
-		].join('\r\n')
-		const csrf = await getCsrfToken(getCsrfEndpoint(CUSTOMER_PROJECT_SALES_ORDER_URL))
-		const timeout = createTimeoutController(SAP_TIMEOUT_MS)
-		try {
-			const response = await fetch(new URL('$batch', serviceRoot), {
-				method: 'POST',
-				headers: buildHeaders({ 'Content-Type': `multipart/mixed; boundary=${batch}`, Accept: 'multipart/mixed', 'x-csrf-token': csrf.token, Cookie: csrf.cookie }),
-				body,
-				signal: timeout.signal,
-			})
-			if (!response.ok) throw new Error(`SAP billing update failed (${response.status}): ${await parseError(response)}`)
-			const result = await response.text()
-			const parts = result.split(/(?=HTTP\/1\.[01] \d{3})/)
-			const failure = parts.find(part => /^HTTP\/1\.[01] [45]/.test(part))
-			if (failure) {
-				const json = failure.match(/\{[\s\S]*\}(?=\s*(?:--|$))/)?.[0]
-				let message = failure.split(/\r?\n/)[0]
-				try { const error = JSON.parse(json).error; message = error.message?.value || error.message || message } catch { /* Use the SAP status if no JSON error is available. */ }
-				throw Object.assign(new Error(`SAP rejected the billing changes: ${message}`), { billingRejected: true })
+		return withSapWriteSlot(async () => {
+			if (!operations.length) return { ok: true }
+			const batch = `batch_${crypto.randomUUID()}`
+			const changeset = `changeset_${crypto.randomUUID()}`
+			const body = [
+				`--${batch}`, `Content-Type: multipart/mixed; boundary=${changeset}`, '',
+				...operations.flatMap(({ method, path, body }, index) => [
+					`--${changeset}`, 'Content-Type: application/http', 'Content-Transfer-Encoding: binary', `Content-ID: ${index + 1}`, '',
+					`${method} ${new URL(path.replace(/#/g, '%23').replace(/\?/g, '%3F'), serviceRoot).pathname} HTTP/1.1`,
+					'Accept: application/json',
+					...(body ? ['Content-Type: application/json', '', JSON.stringify(body)] : ['']), '',
+				]),
+				`--${changeset}--`, `--${batch}--`, '',
+			].join('\r\n')
+			const csrf = await getCsrfToken(getCsrfEndpoint(CUSTOMER_PROJECT_SALES_ORDER_URL))
+			// A dispatched mutation must settle without a client abort.
+			{
+				const response = await fetch(new URL('$batch', serviceRoot), {
+					method: 'POST',
+					headers: buildHeaders({ 'Content-Type': `multipart/mixed; boundary=${batch}`, Accept: 'multipart/mixed', 'x-csrf-token': csrf.token, Cookie: csrf.cookie }),
+					body,
+					redirect: 'error',
+				})
+				if (!response.ok) throw new Error(`SAP billing update failed (${response.status}): ${await parseError(response)}`)
+				const result = await response.text()
+				const parts = result.split(/(?=HTTP\/1\.[01] \d{3})/)
+				const failure = parts.find(part => /^HTTP\/1\.[01] [45]/.test(part))
+				if (failure) {
+					const json = failure.match(/\{[\s\S]*\}(?=\s*(?:--|$))/)?.[0]
+					let message = failure.split(/\r?\n/)[0]
+					try { const error = JSON.parse(json).error; message = error.message?.value || error.message || message } catch { /* Use the SAP status if no JSON error is available. */ }
+					throw Object.assign(new Error(`SAP rejected the billing changes: ${message}`), { billingRejected: true })
+				}
+				if (parts.filter(part => /^HTTP\/1\.[01] 2/.test(part)).length !== operations.length) {
+					throw new Error('SAP did not confirm every billing update. Reload Billing before retrying.')
+				}
+				return { ok: true }
 			}
-			if (parts.filter(part => /^HTTP\/1\.[01] 2/.test(part)).length !== operations.length) {
-				throw new Error('SAP did not confirm every billing update. Reload Billing before retrying.')
-			}
-			return { ok: true }
-		} finally {
-			timeout.clear()
-		}
+		}, Buffer.byteLength(JSON.stringify(operations) ?? ""))
 	},
 
 	async createCustomerProjectSalesOrderItem({ projectId, salesOrderId, item }) {
@@ -2063,176 +2437,176 @@ export const sapProjectIntegration = {
 	},
 
 	async createBillingItemsBatch(items) {
-		if (!Array.isArray(items) || !items.length) return []
-		const csrfEndpoint = getCsrfEndpoint(CUSTOMER_PROJECT_SALES_ORDER_URL)
-		const csrf = await getCsrfToken(csrfEndpoint)
-		const batchUrl = new URL('$batch', CUSTOMER_PROJECT_SALES_ORDER_URL).toString()
-		const batchBoundary = `batch_billing_${Date.now()}_${Math.random().toString(16).slice(2)}`
-		const bodyPayload = items.map((item, index) => {
-			const changeBoundary = `changeset_${index + 1}_${Math.random().toString(16).slice(2)}`
-			return [
-				`--${batchBoundary}`,
-				`Content-Type: multipart/mixed; boundary=${changeBoundary}`,
-				'',
-				`--${changeBoundary}`,
-				'Content-Type: application/http',
-				'Content-Transfer-Encoding: binary',
-				`Content-ID: ${index + 1}`,
-				'',
-				'POST A_CustProjSlsOrdItem HTTP/1.1',
-				'Content-Type: application/json',
-				'Accept: application/json',
-				'',
-				JSON.stringify(item),
-				`--${changeBoundary}--`,
-				'',
-			].join('\r\n')
-		}).join('') + `--${batchBoundary}--\r\n`
-		const timeout = createTimeoutController(SAP_TIMEOUT_MS * 3)
-		try {
-			const response = await fetch(batchUrl, {
-				method: 'POST',
-				headers: buildHeaders({ 'Content-Type': `multipart/mixed; boundary=${batchBoundary}`, Accept: 'multipart/mixed', 'x-csrf-token': csrf.token, Cookie: csrf.cookie }),
-				body: bodyPayload,
-				signal: timeout.signal,
-			})
-			const body = await response.text()
-			if (!response.ok) throw makeSapError({ method: 'POST', url: batchUrl, status: response.status, details: body.slice(0, 2000), message: `SAP billing batch request failed (${response.status}).` })
-			const results = items.map(() => ({ status: 'unknown', reason: 'SAP response did not include this billing item; verify in SAP before retrying.', rawStatus: 0 }))
-			const responseParts = body.split(/(?=Content-Type:\s*application\/http\b)/i).filter(part => /^Content-Type:\s*application\/http\b/i.test(part.trimStart()))
-			let responseOrder = 0
-			for (const part of responseParts) {
-				const contentId = part.match(/Content-ID:\s*["']?(\d+)["']?/i)?.[1]
-				const resultIndex = contentId ? Number(contentId) - 1 : responseOrder
-				responseOrder += 1
-				if (!Number.isInteger(resultIndex) || resultIndex < 0 || resultIndex >= results.length) continue
-				const status = part.match(/HTTP\/1\.[01]\s+(\d{3})\s*([^\r\n]*)/i)
-				const code = status ? Number(status[1]) : 0
-				let reason = status?.[2]?.trim() || ''
-				const jsonStart = part.indexOf('{')
-				if (jsonStart >= 0) {
-					let depth = 0; let quoted = false; let escaped = false; let jsonEnd = -1
-					for (let cursor = jsonStart; cursor < part.length; cursor += 1) {
-						const char = part[cursor]
-						if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false; continue }
-						if (char === '"') quoted = true
-						else if (char === '{') depth += 1
-						else if (char === '}' && --depth === 0) { jsonEnd = cursor + 1; break }
+		return withSapWriteSlot(async () => {
+			if (!Array.isArray(items) || !items.length) return []
+			const csrfEndpoint = getCsrfEndpoint(CUSTOMER_PROJECT_SALES_ORDER_URL)
+			const csrf = await getCsrfToken(csrfEndpoint)
+			const batchUrl = new URL('$batch', CUSTOMER_PROJECT_SALES_ORDER_URL).toString()
+			const batchBoundary = `batch_billing_${Date.now()}_${Math.random().toString(16).slice(2)}`
+			const bodyPayload = items.map((item, index) => {
+				const changeBoundary = `changeset_${index + 1}_${Math.random().toString(16).slice(2)}`
+				return [
+					`--${batchBoundary}`,
+					`Content-Type: multipart/mixed; boundary=${changeBoundary}`,
+					'',
+					`--${changeBoundary}`,
+					'Content-Type: application/http',
+					'Content-Transfer-Encoding: binary',
+					`Content-ID: ${index + 1}`,
+					'',
+					'POST A_CustProjSlsOrdItem HTTP/1.1',
+					'Content-Type: application/json',
+					'Accept: application/json',
+					'',
+					JSON.stringify(item),
+					`--${changeBoundary}--`,
+					'',
+				].join('\r\n')
+			}).join('') + `--${batchBoundary}--\r\n`
+			// A dispatched mutation must settle without a client abort.
+			try {
+				const response = await fetch(batchUrl, {
+					method: 'POST',
+					headers: buildHeaders({ 'Content-Type': `multipart/mixed; boundary=${batchBoundary}`, Accept: 'multipart/mixed', 'x-csrf-token': csrf.token, Cookie: csrf.cookie }),
+					body: bodyPayload,
+					redirect: 'error',
+				})
+				const body = await response.text()
+				if (!response.ok) throw makeSapError({ method: 'POST', url: batchUrl, status: response.status, details: body.slice(0, 2000), message: `SAP billing batch request failed (${response.status}).` })
+				const results = items.map(() => ({ status: 'unknown', reason: 'SAP response did not include this billing item; verify in SAP before retrying.', rawStatus: 0 }))
+				const responseParts = body.split(/(?=Content-Type:\s*application\/http\b)/i).filter(part => /^Content-Type:\s*application\/http\b/i.test(part.trimStart()))
+				let responseOrder = 0
+				for (const part of responseParts) {
+					const contentId = part.match(/Content-ID:\s*["']?(\d+)["']?/i)?.[1]
+					const resultIndex = contentId ? Number(contentId) - 1 : responseOrder
+					responseOrder += 1
+					if (!Number.isInteger(resultIndex) || resultIndex < 0 || resultIndex >= results.length) continue
+					const status = part.match(/HTTP\/1\.[01]\s+(\d{3})\s*([^\r\n]*)/i)
+					const code = status ? Number(status[1]) : 0
+					let reason = status?.[2]?.trim() || ''
+					const jsonStart = part.indexOf('{')
+					if (jsonStart >= 0) {
+						let depth = 0; let quoted = false; let escaped = false; let jsonEnd = -1
+						for (let cursor = jsonStart; cursor < part.length; cursor += 1) {
+							const char = part[cursor]
+							if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false; continue }
+							if (char === '"') quoted = true
+							else if (char === '{') depth += 1
+							else if (char === '}' && --depth === 0) { jsonEnd = cursor + 1; break }
+						}
+						if (jsonEnd > jsonStart) {
+							try {
+								const data = JSON.parse(part.slice(jsonStart, jsonEnd))
+								const message = data?.error?.message
+								reason = typeof message === 'string' ? message : message?.value || data?.message || reason
+							} catch { /* Keep the HTTP reason when SAP returns non-JSON error content. */ }
+						}
 					}
-					if (jsonEnd > jsonStart) {
-						try {
-							const data = JSON.parse(part.slice(jsonStart, jsonEnd))
-							const message = data?.error?.message
-							reason = typeof message === 'string' ? message : message?.value || data?.message || reason
-						} catch { /* Keep the HTTP reason when SAP returns non-JSON error content. */ }
+					if (!reason && code >= 400) reason = part.match(/<message[^>]*>([\s\S]*?)<\/message>/i)?.[1]?.replace(/<[^>]+>/g, '').trim() || ''
+					results[resultIndex] = {
+						status: code >= 200 && code < 300 ? 'success' : code ? 'failed' : 'unknown',
+						reason: code >= 200 && code < 300 ? '' : reason || (code ? `SAP rejected the request (${code}).` : 'SAP response did not include this billing item; verify in SAP before retrying.'),
+						rawStatus: code,
 					}
 				}
-				if (!reason && code >= 400) reason = part.match(/<message[^>]*>([\s\S]*?)<\/message>/i)?.[1]?.replace(/<[^>]+>/g, '').trim() || ''
-				results[resultIndex] = {
-					status: code >= 200 && code < 300 ? 'success' : code ? 'failed' : 'unknown',
-					reason: code >= 200 && code < 300 ? '' : reason || (code ? `SAP rejected the request (${code}).` : 'SAP response did not include this billing item; verify in SAP before retrying.'),
-					rawStatus: code,
+				return results
+			} catch (error) {
+				if (error?.name === 'AbortError') {
+					const timeoutError = new Error('SAP billing batch timed out. Verify created billing items in SAP before retrying.')
+					timeoutError.code = 'sap-timeout'
+					throw timeoutError
 				}
+				throw error
 			}
-			return results
-		} catch (error) {
-			if (error?.name === 'AbortError') {
-				const timeoutError = new Error('SAP billing batch timed out. Verify created billing items in SAP before retrying.')
-				timeoutError.code = 'sap-timeout'
-				throw timeoutError
-			}
-			throw error
-		} finally {
-			timeout.clear()
-		}
+		}, Buffer.byteLength(JSON.stringify(items) ?? ""))
 	},
 
 	async createBillingPlanItemsBatch(items) {
-		if (!Array.isArray(items) || !items.length) return []
-		const csrfEndpoint = getCsrfEndpoint(CUSTOMER_PROJECT_SALES_ORDER_URL)
-		const csrf = await getCsrfToken(csrfEndpoint)
-		const batchUrl = new URL('$batch', CUSTOMER_PROJECT_SALES_ORDER_URL).toString()
-		const batchBoundary = `batch_due_${Date.now()}_${Math.random().toString(16).slice(2)}`
-		const bodyPayload = items.map((item, index) => {
-			const changeBoundary = `changeset_${index + 1}_${Math.random().toString(16).slice(2)}`
-			return [
-				`--${batchBoundary}`,
-				`Content-Type: multipart/mixed; boundary=${changeBoundary}`,
-				'',
-				`--${changeBoundary}`,
-				'Content-Type: application/http',
-				'Content-Transfer-Encoding: binary',
-				`Content-ID: ${index + 1}`,
-				'',
-				'POST A_CustProjSlsOrdItmBillgPlnItm HTTP/1.1',
-				'Content-Type: application/json',
-				'Accept: application/json',
-				'',
-				JSON.stringify(item),
-				`--${changeBoundary}--`,
-				'',
-			].join('\r\n')
-		}).join('') + `--${batchBoundary}--\r\n`
-		const timeout = createTimeoutController(SAP_TIMEOUT_MS * 3)
-		try {
-			const response = await fetch(batchUrl, {
-				method: 'POST',
-				headers: buildHeaders({ 'Content-Type': `multipart/mixed; boundary=${batchBoundary}`, Accept: 'multipart/mixed', 'x-csrf-token': csrf.token, Cookie: csrf.cookie }),
-				body: bodyPayload,
-				signal: timeout.signal,
-			})
-			const body = await response.text()
-			if (!response.ok) throw makeSapError({ method: 'POST', url: batchUrl, status: response.status, details: body.slice(0, 2000), message: `SAP billing due dates batch request failed (${response.status}).` })
-			const results = items.map(() => ({ status: 'unknown', reason: 'SAP response did not include this billing due date; verify in SAP before retrying.', billingPlanItem: '', rawStatus: 0 }))
-			const responseParts = body.split(/(?=Content-Type:\s*application\/http\b)/i).filter(part => /^Content-Type:\s*application\/http\b/i.test(part.trimStart()))
-			let responseOrder = 0
-			for (const part of responseParts) {
-				const contentId = part.match(/Content-ID:\s*["']?(\d+)["']?/i)?.[1]
-				const resultIndex = contentId ? Number(contentId) - 1 : responseOrder
-				responseOrder += 1
-				if (!Number.isInteger(resultIndex) || resultIndex < 0 || resultIndex >= results.length) continue
-				const status = part.match(/HTTP\/1\.[01]\s+(\d{3})\s*([^\r\n]*)/i)
-				const code = status ? Number(status[1]) : 0
-				let reason = status?.[2]?.trim() || ''
-				let billingPlanItem = ''
-				const jsonStart = part.indexOf('{')
-				if (jsonStart >= 0) {
-					let depth = 0; let quoted = false; let escaped = false; let jsonEnd = -1
-					for (let cursor = jsonStart; cursor < part.length; cursor += 1) {
-						const char = part[cursor]
-						if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false; continue }
-						if (char === '"') quoted = true
-						else if (char === '{') depth += 1
-						else if (char === '}' && --depth === 0) { jsonEnd = cursor + 1; break }
+		return withSapWriteSlot(async () => {
+			if (!Array.isArray(items) || !items.length) return []
+			const csrfEndpoint = getCsrfEndpoint(CUSTOMER_PROJECT_SALES_ORDER_URL)
+			const csrf = await getCsrfToken(csrfEndpoint)
+			const batchUrl = new URL('$batch', CUSTOMER_PROJECT_SALES_ORDER_URL).toString()
+			const batchBoundary = `batch_due_${Date.now()}_${Math.random().toString(16).slice(2)}`
+			const bodyPayload = items.map((item, index) => {
+				const changeBoundary = `changeset_${index + 1}_${Math.random().toString(16).slice(2)}`
+				return [
+					`--${batchBoundary}`,
+					`Content-Type: multipart/mixed; boundary=${changeBoundary}`,
+					'',
+					`--${changeBoundary}`,
+					'Content-Type: application/http',
+					'Content-Transfer-Encoding: binary',
+					`Content-ID: ${index + 1}`,
+					'',
+					'POST A_CustProjSlsOrdItmBillgPlnItm HTTP/1.1',
+					'Content-Type: application/json',
+					'Accept: application/json',
+					'',
+					JSON.stringify(item),
+					`--${changeBoundary}--`,
+					'',
+				].join('\r\n')
+			}).join('') + `--${batchBoundary}--\r\n`
+			// A dispatched mutation must settle without a client abort.
+			try {
+				const response = await fetch(batchUrl, {
+					method: 'POST',
+					headers: buildHeaders({ 'Content-Type': `multipart/mixed; boundary=${batchBoundary}`, Accept: 'multipart/mixed', 'x-csrf-token': csrf.token, Cookie: csrf.cookie }),
+					body: bodyPayload,
+					redirect: 'error',
+				})
+				const body = await response.text()
+				if (!response.ok) throw makeSapError({ method: 'POST', url: batchUrl, status: response.status, details: body.slice(0, 2000), message: `SAP billing due dates batch request failed (${response.status}).` })
+				const results = items.map(() => ({ status: 'unknown', reason: 'SAP response did not include this billing due date; verify in SAP before retrying.', billingPlanItem: '', rawStatus: 0 }))
+				const responseParts = body.split(/(?=Content-Type:\s*application\/http\b)/i).filter(part => /^Content-Type:\s*application\/http\b/i.test(part.trimStart()))
+				let responseOrder = 0
+				for (const part of responseParts) {
+					const contentId = part.match(/Content-ID:\s*["']?(\d+)["']?/i)?.[1]
+					const resultIndex = contentId ? Number(contentId) - 1 : responseOrder
+					responseOrder += 1
+					if (!Number.isInteger(resultIndex) || resultIndex < 0 || resultIndex >= results.length) continue
+					const status = part.match(/HTTP\/1\.[01]\s+(\d{3})\s*([^\r\n]*)/i)
+					const code = status ? Number(status[1]) : 0
+					let reason = status?.[2]?.trim() || ''
+					let billingPlanItem = ''
+					const jsonStart = part.indexOf('{')
+					if (jsonStart >= 0) {
+						let depth = 0; let quoted = false; let escaped = false; let jsonEnd = -1
+						for (let cursor = jsonStart; cursor < part.length; cursor += 1) {
+							const char = part[cursor]
+							if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false; continue }
+							if (char === '"') quoted = true
+							else if (char === '{') depth += 1
+							else if (char === '}' && --depth === 0) { jsonEnd = cursor + 1; break }
+						}
+						if (jsonEnd > jsonStart) {
+							try {
+								const data = JSON.parse(part.slice(jsonStart, jsonEnd))
+								if (data?.d?.BillingPlanItem) billingPlanItem = String(data.d.BillingPlanItem).trim()
+								const message = data?.error?.message
+								reason = typeof message === 'string' ? message : message?.value || data?.message || reason
+							} catch { /* Keep the HTTP reason when SAP returns non-JSON error content. */ }
+						}
 					}
-					if (jsonEnd > jsonStart) {
-						try {
-							const data = JSON.parse(part.slice(jsonStart, jsonEnd))
-							if (data?.d?.BillingPlanItem) billingPlanItem = String(data.d.BillingPlanItem).trim()
-							const message = data?.error?.message
-							reason = typeof message === 'string' ? message : message?.value || data?.message || reason
-						} catch { /* Keep the HTTP reason when SAP returns non-JSON error content. */ }
+					if (!reason && code >= 400) reason = part.match(/<message[^>]*>([\s\S]*?)<\/message>/i)?.[1]?.replace(/<[^>]+>/g, '').trim() || ''
+					results[resultIndex] = {
+						status: code >= 200 && code < 300 ? 'success' : code ? 'failed' : 'unknown',
+						reason: code >= 200 && code < 300 ? '' : reason || (code ? `SAP rejected the request (${code}).` : 'SAP response did not include this billing due date; verify in SAP before retrying.'),
+						billingPlanItem,
+						rawStatus: code,
 					}
 				}
-				if (!reason && code >= 400) reason = part.match(/<message[^>]*>([\s\S]*?)<\/message>/i)?.[1]?.replace(/<[^>]+>/g, '').trim() || ''
-				results[resultIndex] = {
-					status: code >= 200 && code < 300 ? 'success' : code ? 'failed' : 'unknown',
-					reason: code >= 200 && code < 300 ? '' : reason || (code ? `SAP rejected the request (${code}).` : 'SAP response did not include this billing due date; verify in SAP before retrying.'),
-					billingPlanItem,
-					rawStatus: code,
+				return results
+			} catch (error) {
+				if (error?.name === 'AbortError') {
+					const timeoutError = new Error('SAP billing due dates batch timed out. Verify created due dates in SAP before retrying.')
+					timeoutError.code = 'sap-timeout'
+					throw timeoutError
 				}
+				throw error
 			}
-			return results
-		} catch (error) {
-			if (error?.name === 'AbortError') {
-				const timeoutError = new Error('SAP billing due dates batch timed out. Verify created due dates in SAP before retrying.')
-				timeoutError.code = 'sap-timeout'
-				throw timeoutError
-			}
-			throw error
-		} finally {
-			timeout.clear()
-		}
+		}, Buffer.byteLength(JSON.stringify(items) ?? ""))
 	},
 
 	async getWorkPackageServices({ workPackageId }) {
@@ -2354,82 +2728,84 @@ export const sapProjectIntegration = {
 	},
 
 	async createWorkPackagesBatch(workPackages) {
-		if (!Array.isArray(workPackages) || !workPackages.length) return []
-		const csrfEndpoint = getCsrfEndpoint(WORK_PACKAGE_SET_URL)
-		const csrf = await getCsrfToken(csrfEndpoint)
-		const batchUrl = new URL('$batch', WORK_PACKAGE_SET_URL).toString()
-		const batchBoundary = `batch_${Date.now()}_${Math.random().toString(16).slice(2)}`
-		const changesets = workPackages.map((item, index) => {
-			const changeBoundary = `changeset_${index + 1}_${Math.random().toString(16).slice(2)}`
-			return [
-				`--${batchBoundary}`,
-				`Content-Type: multipart/mixed; boundary=${changeBoundary}`,
-				'',
-				`--${changeBoundary}`,
-				'Content-Type: application/http',
-				'Content-Transfer-Encoding: binary',
-				`Content-ID: ${index + 1}`,
-				'',
-				`POST WorkPackageSet HTTP/1.1`,
-				'Content-Type: application/json',
-				'Accept: application/json',
-				'',
-				JSON.stringify(item),
-				`--${changeBoundary}--`,
-				'',
-			].join('\r\n')
-		}).join('') + `--${batchBoundary}--\r\n`
-		const timeout = createTimeoutController(SAP_TIMEOUT_MS * 3)
-		try {
-			const response = await fetch(batchUrl, {
-				method: 'POST',
-				headers: buildHeaders({ 'Content-Type': `multipart/mixed; boundary=${batchBoundary}`, Accept: 'multipart/mixed', 'x-csrf-token': csrf.token, Cookie: csrf.cookie }),
-				body: changesets,
-				signal: timeout.signal,
-			})
-			const body = await response.text()
-			if (!response.ok) throw makeSapError({ method: 'POST', url: batchUrl, status: response.status, details: body.slice(0, 2000), message: `SAP batch request failed (${response.status}).` })
-			const results = workPackages.map(() => ({ status: 'unknown', reason: 'SAP response did not include this row; verify in SAP before retrying.', rawStatus: 0 }))
-			const responseParts = body.split(/(?=Content-Type:\s*application\/http\b)/i).filter(part => /^Content-Type:\s*application\/http\b/i.test(part.trimStart()))
-		let responseOrder = 0
-		for (const part of responseParts) {
-			const contentId = part.match(/Content-ID:\s*["']?(\d+)["']?/i)?.[1]
-			const resultIndex = contentId ? Number(contentId) - 1 : responseOrder
-			responseOrder += 1
-			if (!Number.isInteger(resultIndex) || resultIndex < 0 || resultIndex >= results.length) continue
-			const status = part.match(/HTTP\/1\.[01]\s+(\d{3})\s*([^\r\n]*)/i)
-			const code = status ? Number(status[1]) : 0
-			let reason = status?.[2]?.trim() || ''
-			const jsonStart = part.indexOf('{')
-			if (jsonStart >= 0) {
-				let depth = 0; let quoted = false; let escaped = false; let jsonEnd = -1
-				for (let cursor = jsonStart; cursor < part.length; cursor += 1) {
-					const char = part[cursor]
-					if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false; continue }
-					if (char === '"') quoted = true
-					else if (char === '{') depth += 1
-					else if (char === '}' && --depth === 0) { jsonEnd = cursor + 1; break }
+		return withSapWriteSlot(async () => {
+			if (!Array.isArray(workPackages) || !workPackages.length) return []
+			const csrfEndpoint = getCsrfEndpoint(WORK_PACKAGE_SET_URL)
+			const csrf = await getCsrfToken(csrfEndpoint)
+			const batchUrl = new URL('$batch', WORK_PACKAGE_SET_URL).toString()
+			const batchBoundary = `batch_${Date.now()}_${Math.random().toString(16).slice(2)}`
+			const changesets = workPackages.map((item, index) => {
+				const changeBoundary = `changeset_${index + 1}_${Math.random().toString(16).slice(2)}`
+				return [
+					`--${batchBoundary}`,
+					`Content-Type: multipart/mixed; boundary=${changeBoundary}`,
+					'',
+					`--${changeBoundary}`,
+					'Content-Type: application/http',
+					'Content-Transfer-Encoding: binary',
+					`Content-ID: ${index + 1}`,
+					'',
+					`POST WorkPackageSet HTTP/1.1`,
+					'Content-Type: application/json',
+					'Accept: application/json',
+					'',
+					JSON.stringify(item),
+					`--${changeBoundary}--`,
+					'',
+				].join('\r\n')
+			}).join('') + `--${batchBoundary}--\r\n`
+			// A dispatched mutation must settle without a client abort.
+			try {
+				const response = await fetch(batchUrl, {
+					method: 'POST',
+					headers: buildHeaders({ 'Content-Type': `multipart/mixed; boundary=${batchBoundary}`, Accept: 'multipart/mixed', 'x-csrf-token': csrf.token, Cookie: csrf.cookie }),
+					body: changesets,
+					redirect: 'error',
+				})
+				const body = await response.text()
+				if (!response.ok) throw makeSapError({ method: 'POST', url: batchUrl, status: response.status, details: body.slice(0, 2000), message: `SAP batch request failed (${response.status}).` })
+				const results = workPackages.map(() => ({ status: 'unknown', reason: 'SAP response did not include this row; verify in SAP before retrying.', rawStatus: 0 }))
+				const responseParts = body.split(/(?=Content-Type:\s*application\/http\b)/i).filter(part => /^Content-Type:\s*application\/http\b/i.test(part.trimStart()))
+			let responseOrder = 0
+			for (const part of responseParts) {
+				const contentId = part.match(/Content-ID:\s*["']?(\d+)["']?/i)?.[1]
+				const resultIndex = contentId ? Number(contentId) - 1 : responseOrder
+				responseOrder += 1
+				if (!Number.isInteger(resultIndex) || resultIndex < 0 || resultIndex >= results.length) continue
+				const status = part.match(/HTTP\/1\.[01]\s+(\d{3})\s*([^\r\n]*)/i)
+				const code = status ? Number(status[1]) : 0
+				let reason = status?.[2]?.trim() || ''
+				const jsonStart = part.indexOf('{')
+				if (jsonStart >= 0) {
+					let depth = 0; let quoted = false; let escaped = false; let jsonEnd = -1
+					for (let cursor = jsonStart; cursor < part.length; cursor += 1) {
+						const char = part[cursor]
+						if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false; continue }
+						if (char === '"') quoted = true
+						else if (char === '{') depth += 1
+						else if (char === '}' && --depth === 0) { jsonEnd = cursor + 1; break }
+					}
+					if (jsonEnd > jsonStart) {
+						try {
+							const data = JSON.parse(part.slice(jsonStart, jsonEnd))
+							const message = data?.error?.message
+							reason = typeof message === 'string' ? message : message?.value || data?.message || reason
+						} catch { /* Keep the HTTP reason when SAP returns non-JSON error content. */ }
+					}
 				}
-				if (jsonEnd > jsonStart) {
-					try {
-						const data = JSON.parse(part.slice(jsonStart, jsonEnd))
-						const message = data?.error?.message
-						reason = typeof message === 'string' ? message : message?.value || data?.message || reason
-					} catch { /* Keep the HTTP reason when SAP returns non-JSON error content. */ }
+				if (!reason && code >= 400) reason = part.match(/<message[^>]*>([\s\S]*?)<\/message>/i)?.[1]?.replace(/<[^>]+>/g, '').trim() || ''
+				results[resultIndex] = { status: code >= 200 && code < 300 ? 'success' : code ? 'failed' : 'unknown', reason: code >= 200 && code < 300 ? '' : reason || (code ? `SAP rejected the request (${code}).` : 'SAP response did not include this row; verify in SAP before retrying.'), rawStatus: code }
+			}
+			return results
+			} catch (error) {
+				if (error?.name === 'AbortError') {
+					const timeoutError = new Error('SAP batch timed out. The final outcome may be unknown; verify in SAP before retrying.')
+					timeoutError.code = 'sap-timeout'
+					throw timeoutError
 				}
+				throw error
 			}
-			if (!reason && code >= 400) reason = part.match(/<message[^>]*>([\s\S]*?)<\/message>/i)?.[1]?.replace(/<[^>]+>/g, '').trim() || ''
-			results[resultIndex] = { status: code >= 200 && code < 300 ? 'success' : code ? 'failed' : 'unknown', reason: code >= 200 && code < 300 ? '' : reason || (code ? `SAP rejected the request (${code}).` : 'SAP response did not include this row; verify in SAP before retrying.'), rawStatus: code }
-		}
-		return results
-		} catch (error) {
-			if (error?.name === 'AbortError') {
-				const timeoutError = new Error('SAP batch timed out. The final outcome may be unknown; verify in SAP before retrying.')
-				timeoutError.code = 'sap-timeout'
-				throw timeoutError
-			}
-			throw error
-		} finally { timeout.clear() }
+		}, Buffer.byteLength(JSON.stringify(workPackages) ?? ""))
 	},
 
 	async getWorkPackageFunctions(projectId, workPackageId) {
@@ -2469,86 +2845,88 @@ export const sapProjectIntegration = {
 	},
 
 	async updateWorkPackagesBatch(updates) {
-		if (!Array.isArray(updates) || !updates.length) return []
-		const csrfEndpoint = getCsrfEndpoint(WORK_PACKAGE_SET_URL)
-		const csrf = await getCsrfToken(csrfEndpoint)
-		const batchUrl = new URL('$batch', WORK_PACKAGE_SET_URL).toString()
-		const batchBoundary = `batch_wp_upd_${Date.now()}_${Math.random().toString(16).slice(2)}`
-		const changesets = updates.map((item, index) => {
-			const changeBoundary = `changeset_${index + 1}_${Math.random().toString(16).slice(2)}`
-			const keyProjectId = encodeURIComponent(toSafeODataString(item.projectId))
-			const keyWorkPackageId = encodeURIComponent(toSafeODataString(item.workPackageId))
-			const keyWorkPackageName = encodeURIComponent(toSafeODataString(item.workPackageName))
-			return [
-				`--${batchBoundary}`,
-				`Content-Type: multipart/mixed; boundary=${changeBoundary}`,
-				'',
-				`--${changeBoundary}`,
-				'Content-Type: application/http',
-				'Content-Transfer-Encoding: binary',
-				`Content-ID: ${index + 1}`,
-				'',
-				`PATCH WorkPackageSet(ProjectID='${keyProjectId}',WorkPackageID='${keyWorkPackageId}',WorkPackageName='${keyWorkPackageName}') HTTP/1.1`,
-				'Content-Type: application/json',
-				'Accept: application/json',
-				'If-Match: *',
-				'',
-				JSON.stringify(item.payload || {}),
-				`--${changeBoundary}--`,
-				'',
-			].join('\r\n')
-		}).join('') + `--${batchBoundary}--\r\n`
-		const timeout = createTimeoutController(SAP_TIMEOUT_MS * 3)
-		try {
-			const response = await fetch(batchUrl, {
-				method: 'POST',
-				headers: buildHeaders({ 'Content-Type': `multipart/mixed; boundary=${batchBoundary}`, Accept: 'multipart/mixed', 'x-csrf-token': csrf.token, Cookie: csrf.cookie }),
-				body: changesets,
-				signal: timeout.signal,
-			})
-			const body = await response.text()
-			if (!response.ok) throw makeSapError({ method: 'POST', url: batchUrl, status: response.status, details: body.slice(0, 2000), message: `SAP work package update batch failed (${response.status}).` })
-			const results = updates.map(() => ({ status: 'unknown', reason: 'SAP response did not include this row; verify in SAP before retrying.', rawStatus: 0 }))
-			const responseParts = body.split(/(?=Content-Type:\s*application\/http\b)/i).filter(part => /^Content-Type:\s*application\/http\b/i.test(part.trimStart()))
-			let responseOrder = 0
-			for (const part of responseParts) {
-				const contentId = part.match(/Content-ID:\s*["']?(\d+)["']?/i)?.[1]
-				const resultIndex = contentId ? Number(contentId) - 1 : responseOrder
-				responseOrder += 1
-				if (!Number.isInteger(resultIndex) || resultIndex < 0 || resultIndex >= results.length) continue
-				const status = part.match(/HTTP\/1\.[01]\s+(\d{3})\s*([^\r\n]*)/i)
-				const code = status ? Number(status[1]) : 0
-				let reason = status?.[2]?.trim() || ''
-				const jsonStart = part.indexOf('{')
-				if (jsonStart >= 0) {
-					let depth = 0; let quoted = false; let escaped = false; let jsonEnd = -1
-					for (let cursor = jsonStart; cursor < part.length; cursor += 1) {
-						const char = part[cursor]
-						if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false; continue }
-						if (char === '"') quoted = true
-						else if (char === '{') depth += 1
-						else if (char === '}' && --depth === 0) { jsonEnd = cursor + 1; break }
+		return withSapWriteSlot(async () => {
+			if (!Array.isArray(updates) || !updates.length) return []
+			const csrfEndpoint = getCsrfEndpoint(WORK_PACKAGE_SET_URL)
+			const csrf = await getCsrfToken(csrfEndpoint)
+			const batchUrl = new URL('$batch', WORK_PACKAGE_SET_URL).toString()
+			const batchBoundary = `batch_wp_upd_${Date.now()}_${Math.random().toString(16).slice(2)}`
+			const changesets = updates.map((item, index) => {
+				const changeBoundary = `changeset_${index + 1}_${Math.random().toString(16).slice(2)}`
+				const keyProjectId = encodeURIComponent(toSafeODataString(item.projectId))
+				const keyWorkPackageId = encodeURIComponent(toSafeODataString(item.workPackageId))
+				const keyWorkPackageName = encodeURIComponent(toSafeODataString(item.workPackageName))
+				return [
+					`--${batchBoundary}`,
+					`Content-Type: multipart/mixed; boundary=${changeBoundary}`,
+					'',
+					`--${changeBoundary}`,
+					'Content-Type: application/http',
+					'Content-Transfer-Encoding: binary',
+					`Content-ID: ${index + 1}`,
+					'',
+					`PATCH WorkPackageSet(ProjectID='${keyProjectId}',WorkPackageID='${keyWorkPackageId}',WorkPackageName='${keyWorkPackageName}') HTTP/1.1`,
+					'Content-Type: application/json',
+					'Accept: application/json',
+					'If-Match: *',
+					'',
+					JSON.stringify(item.payload || {}),
+					`--${changeBoundary}--`,
+					'',
+				].join('\r\n')
+			}).join('') + `--${batchBoundary}--\r\n`
+			// A dispatched mutation must settle without a client abort.
+			try {
+				const response = await fetch(batchUrl, {
+					method: 'POST',
+					headers: buildHeaders({ 'Content-Type': `multipart/mixed; boundary=${batchBoundary}`, Accept: 'multipart/mixed', 'x-csrf-token': csrf.token, Cookie: csrf.cookie }),
+					body: changesets,
+					redirect: 'error',
+				})
+				const body = await response.text()
+				if (!response.ok) throw makeSapError({ method: 'POST', url: batchUrl, status: response.status, details: body.slice(0, 2000), message: `SAP work package update batch failed (${response.status}).` })
+				const results = updates.map(() => ({ status: 'unknown', reason: 'SAP response did not include this row; verify in SAP before retrying.', rawStatus: 0 }))
+				const responseParts = body.split(/(?=Content-Type:\s*application\/http\b)/i).filter(part => /^Content-Type:\s*application\/http\b/i.test(part.trimStart()))
+				let responseOrder = 0
+				for (const part of responseParts) {
+					const contentId = part.match(/Content-ID:\s*["']?(\d+)["']?/i)?.[1]
+					const resultIndex = contentId ? Number(contentId) - 1 : responseOrder
+					responseOrder += 1
+					if (!Number.isInteger(resultIndex) || resultIndex < 0 || resultIndex >= results.length) continue
+					const status = part.match(/HTTP\/1\.[01]\s+(\d{3})\s*([^\r\n]*)/i)
+					const code = status ? Number(status[1]) : 0
+					let reason = status?.[2]?.trim() || ''
+					const jsonStart = part.indexOf('{')
+					if (jsonStart >= 0) {
+						let depth = 0; let quoted = false; let escaped = false; let jsonEnd = -1
+						for (let cursor = jsonStart; cursor < part.length; cursor += 1) {
+							const char = part[cursor]
+							if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false; continue }
+							if (char === '"') quoted = true
+							else if (char === '{') depth += 1
+							else if (char === '}' && --depth === 0) { jsonEnd = cursor + 1; break }
+						}
+						if (jsonEnd > jsonStart) {
+							try {
+								const data = JSON.parse(part.slice(jsonStart, jsonEnd))
+								const message = data?.error?.message
+								reason = typeof message === 'string' ? message : message?.value || data?.message || reason
+							} catch { /* Keep the HTTP reason when SAP returns non-JSON error content. */ }
+						}
 					}
-					if (jsonEnd > jsonStart) {
-						try {
-							const data = JSON.parse(part.slice(jsonStart, jsonEnd))
-							const message = data?.error?.message
-							reason = typeof message === 'string' ? message : message?.value || data?.message || reason
-						} catch { /* Keep the HTTP reason when SAP returns non-JSON error content. */ }
-					}
+					if (!reason && code >= 400) reason = part.match(/<message[^>]*>([\s\S]*?)<\/message>/i)?.[1]?.replace(/<[^>]+>/g, '').trim() || ''
+					results[resultIndex] = { status: code >= 200 && code < 300 ? 'success' : code ? 'failed' : 'unknown', reason: code >= 200 && code < 300 ? '' : reason || (code ? `SAP rejected the update (${code}).` : 'SAP response did not include this row; verify in SAP before retrying.'), rawStatus: code }
 				}
-				if (!reason && code >= 400) reason = part.match(/<message[^>]*>([\s\S]*?)<\/message>/i)?.[1]?.replace(/<[^>]+>/g, '').trim() || ''
-				results[resultIndex] = { status: code >= 200 && code < 300 ? 'success' : code ? 'failed' : 'unknown', reason: code >= 200 && code < 300 ? '' : reason || (code ? `SAP rejected the update (${code}).` : 'SAP response did not include this row; verify in SAP before retrying.'), rawStatus: code }
+				return results
+			} catch (error) {
+				if (error?.name === 'AbortError') {
+					const timeoutError = new Error('SAP work package update batch timed out. Verify in SAP before retrying.')
+					timeoutError.code = 'sap-timeout'
+					throw timeoutError
+				}
+				throw error
 			}
-			return results
-		} catch (error) {
-			if (error?.name === 'AbortError') {
-				const timeoutError = new Error('SAP work package update batch timed out. Verify in SAP before retrying.')
-				timeoutError.code = 'sap-timeout'
-				throw timeoutError
-			}
-			throw error
-		} finally { timeout.clear() }
+		}, Buffer.byteLength(JSON.stringify(updates) ?? ""))
 	},
 
 	async deleteWorkPackage({ projectId, workPackageId, workPackageName }) {
@@ -2576,7 +2954,11 @@ export const sapProjectIntegration = {
 	},
 
 	async getWorkPackageWorkItems() {
-		return fetchAllODataCollection(`${WORK_ITEM_SET_URL}?$format=json`)
+		if (pendingWorkPackageWorkItems) return pendingWorkPackageWorkItems
+		const job = timeDependency('WorkItemSet', () => fetchAllODataCollection(`${WORK_ITEM_SET_URL}?$format=json`))
+			.finally(() => { if (pendingWorkPackageWorkItems === job) pendingWorkPackageWorkItems = undefined })
+		pendingWorkPackageWorkItems = job
+		return pendingWorkPackageWorkItems
 	},
 
 	async createWorkPackageWorkItem(workItemPayload) {
@@ -2585,74 +2967,76 @@ export const sapProjectIntegration = {
 	},
 
 	async createWorkPackageWorkItemsBatch(workItems) {
-		if (!Array.isArray(workItems) || !workItems.length) return []
-		const csrfEndpoint = getCsrfEndpoint(WORK_ITEM_SET_URL)
-		const csrf = await getCsrfToken(csrfEndpoint)
-		const batchUrl = new URL('$batch', WORK_ITEM_SET_URL).toString()
-		const batchBoundary = `batch_wi_${Date.now()}_${Math.random().toString(16).slice(2)}`
-		const changesets = workItems.map((item, index) => {
-			const changeBoundary = `changeset_${index + 1}_${Math.random().toString(16).slice(2)}`
-			return [
-				`--${batchBoundary}`,
-				`Content-Type: multipart/mixed; boundary=${changeBoundary}`,
-				'',
-				`--${changeBoundary}`,
-				'Content-Type: application/http',
-				'Content-Transfer-Encoding: binary',
-				`Content-ID: ${index + 1}`,
-				'',
-				'POST WorkItemSet HTTP/1.1',
-				'Content-Type: application/json',
-				'Accept: application/json',
-				'',
-				JSON.stringify(item),
-				`--${changeBoundary}--`,
-				'',
-			].join('\r\n')
-		}).join('') + `--${batchBoundary}--\r\n`
-		const timeout = createTimeoutController(SAP_TIMEOUT_MS * 3)
-		try {
-			const response = await fetch(batchUrl, {
-				method: 'POST',
-				headers: buildHeaders({ 'Content-Type': `multipart/mixed; boundary=${batchBoundary}`, Accept: 'multipart/mixed', 'x-csrf-token': csrf.token, Cookie: csrf.cookie }),
-				body: changesets,
-				signal: timeout.signal,
-			})
-			const body = await response.text()
-			if (!response.ok) throw makeSapError({ method: 'POST', url: batchUrl, status: response.status, details: body.slice(0, 2000), message: `SAP work items batch failed (${response.status}).` })
-			const results = workItems.map(() => ({ status: 'failed', reason: 'SAP did not return a result for this work item.', rawStatus: 0 }))
-			const responseParts = body.split(/(?=Content-Type:\s*application\/http\b)/i).filter(part => /^Content-Type:\s*application\/http\b/i.test(part.trimStart()))
-			let responseOrder = 0
-			for (const part of responseParts) {
-				const contentId = part.match(/Content-ID:\s*["']?(\d+)["']?/i)?.[1]
-				const resultIndex = contentId ? Number(contentId) - 1 : responseOrder
-				responseOrder += 1
-				if (!Number.isInteger(resultIndex) || resultIndex < 0 || resultIndex >= results.length) continue
-				const status = part.match(/HTTP\/1\.[01]\s+(\d{3})\s*([^\r\n]*)/i)
-				const code = status ? Number(status[1]) : 0
-				let reason = status?.[2]?.trim() || ''
-				const jsonStart = part.indexOf('{')
-				if (jsonStart >= 0) {
-					let depth = 0; let quoted = false; let escaped = false; let jsonEnd = -1
-					for (let cursor = jsonStart; cursor < part.length; cursor += 1) {
-						const char = part[cursor]
-						if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false; continue }
-						if (char === '"') quoted = true
-						else if (char === '{') depth += 1
-						else if (char === '}' && --depth === 0) { jsonEnd = cursor + 1; break }
+		return withSapWriteSlot(async () => {
+			if (!Array.isArray(workItems) || !workItems.length) return []
+			const csrfEndpoint = getCsrfEndpoint(WORK_ITEM_SET_URL)
+			const csrf = await getCsrfToken(csrfEndpoint)
+			const batchUrl = new URL('$batch', WORK_ITEM_SET_URL).toString()
+			const batchBoundary = `batch_wi_${Date.now()}_${Math.random().toString(16).slice(2)}`
+			const changesets = workItems.map((item, index) => {
+				const changeBoundary = `changeset_${index + 1}_${Math.random().toString(16).slice(2)}`
+				return [
+					`--${batchBoundary}`,
+					`Content-Type: multipart/mixed; boundary=${changeBoundary}`,
+					'',
+					`--${changeBoundary}`,
+					'Content-Type: application/http',
+					'Content-Transfer-Encoding: binary',
+					`Content-ID: ${index + 1}`,
+					'',
+					'POST WorkItemSet HTTP/1.1',
+					'Content-Type: application/json',
+					'Accept: application/json',
+					'',
+					JSON.stringify(item),
+					`--${changeBoundary}--`,
+					'',
+				].join('\r\n')
+			}).join('') + `--${batchBoundary}--\r\n`
+			// A dispatched mutation must settle without a client abort.
+			{
+				const response = await fetch(batchUrl, {
+					method: 'POST',
+					headers: buildHeaders({ 'Content-Type': `multipart/mixed; boundary=${batchBoundary}`, Accept: 'multipart/mixed', 'x-csrf-token': csrf.token, Cookie: csrf.cookie }),
+					body: changesets,
+					redirect: 'error',
+				})
+				const body = await response.text()
+				if (!response.ok) throw makeSapError({ method: 'POST', url: batchUrl, status: response.status, details: body.slice(0, 2000), message: `SAP work items batch failed (${response.status}).` })
+				const results = workItems.map(() => ({ status: 'failed', reason: 'SAP did not return a result for this work item.', rawStatus: 0 }))
+				const responseParts = body.split(/(?=Content-Type:\s*application\/http\b)/i).filter(part => /^Content-Type:\s*application\/http\b/i.test(part.trimStart()))
+				let responseOrder = 0
+				for (const part of responseParts) {
+					const contentId = part.match(/Content-ID:\s*["']?(\d+)["']?/i)?.[1]
+					const resultIndex = contentId ? Number(contentId) - 1 : responseOrder
+					responseOrder += 1
+					if (!Number.isInteger(resultIndex) || resultIndex < 0 || resultIndex >= results.length) continue
+					const status = part.match(/HTTP\/1\.[01]\s+(\d{3})\s*([^\r\n]*)/i)
+					const code = status ? Number(status[1]) : 0
+					let reason = status?.[2]?.trim() || ''
+					const jsonStart = part.indexOf('{')
+					if (jsonStart >= 0) {
+						let depth = 0; let quoted = false; let escaped = false; let jsonEnd = -1
+						for (let cursor = jsonStart; cursor < part.length; cursor += 1) {
+							const char = part[cursor]
+							if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false; continue }
+							if (char === '"') quoted = true
+							else if (char === '{') depth += 1
+							else if (char === '}' && --depth === 0) { jsonEnd = cursor + 1; break }
+						}
+						if (jsonEnd > jsonStart) {
+							try {
+								const data = JSON.parse(part.slice(jsonStart, jsonEnd))
+								const message = data?.error?.message
+								reason = typeof message === 'string' ? message : message?.value || data?.message || reason
+							} catch { /* ignore non-JSON body */ }
+						}
 					}
-					if (jsonEnd > jsonStart) {
-						try {
-							const data = JSON.parse(part.slice(jsonStart, jsonEnd))
-							const message = data?.error?.message
-							reason = typeof message === 'string' ? message : message?.value || data?.message || reason
-						} catch { /* ignore non-JSON body */ }
-					}
+					results[resultIndex] = { status: code >= 200 && code < 300 ? 'success' : 'failed', reason: code >= 200 && code < 300 ? '' : reason || `SAP rejected work item (${code}).`, rawStatus: code }
 				}
-				results[resultIndex] = { status: code >= 200 && code < 300 ? 'success' : 'failed', reason: code >= 200 && code < 300 ? '' : reason || `SAP rejected work item (${code}).`, rawStatus: code }
+				return results
 			}
-			return results
-		} finally { timeout.clear() }
+		}, Buffer.byteLength(JSON.stringify(workItems) ?? ""))
 	},
 
 	async deleteWorkPackageWorkItem({ projectId, workPackageId, workPackageName, workItem }) {
@@ -2676,85 +3060,87 @@ export const sapProjectIntegration = {
 	},
 
 	async createDemandsBatch(demands) {
-		if (!Array.isArray(demands) || !demands.length) return []
-		const csrf = await getCsrfToken(getCsrfEndpoint(DEMAND_SET_URL))
-		const batchUrl = new URL('$batch', DEMAND_SET_URL).toString()
-		const batchBoundary = `batch_demands_${Date.now()}_${Math.random().toString(16).slice(2)}`
-		const body = demands.map((item, index) => {
-			const changeBoundary = `changeset_demand_${index + 1}_${Math.random().toString(16).slice(2)}`
-			return [
-				`--${batchBoundary}`,
-				`Content-Type: multipart/mixed; boundary=${changeBoundary}`,
-				'',
-				`--${changeBoundary}`,
-				'Content-Type: application/http',
-				'Content-Transfer-Encoding: binary',
-				`Content-ID: ${index + 1}`,
-				'',
-				'POST DemandSet HTTP/1.1',
-				'Content-Type: application/json',
-				'Accept: application/json',
-				'',
-				JSON.stringify(item),
-				`--${changeBoundary}--`,
-				'',
-			].join('\r\n')
-		}).join('') + `--${batchBoundary}--\r\n`
-		const timeout = createTimeoutController(SAP_TIMEOUT_MS * 3)
-		try {
-			const response = await fetch(batchUrl, {
-				method: 'POST',
-				headers: buildHeaders({ 'Content-Type': `multipart/mixed; boundary=${batchBoundary}`, Accept: 'multipart/mixed', 'x-csrf-token': csrf.token, Cookie: csrf.cookie }),
-				body,
-				signal: timeout.signal,
-			})
-			const responseBody = await response.text()
-			if (!response.ok) throw makeSapError({ method: 'POST', url: batchUrl, status: response.status, details: responseBody.slice(0, 2000), message: `SAP demand batch request failed (${response.status}).` })
-			const results = demands.map(() => ({ status: 'unknown', reason: 'SAP response did not include this demand row; verify in SAP before retrying.', rawStatus: 0 }))
-			const parts = responseBody.split(/(?=Content-Type:\s*application\/http\b)/i).filter(part => /^Content-Type:\s*application\/http\b/i.test(part.trimStart()))
-			let responseOrder = 0
-			for (const part of parts) {
-				const contentId = part.match(/Content-ID:\s*["']?(\d+)["']?/i)?.[1]
-				const index = contentId ? Number(contentId) - 1 : responseOrder
-				responseOrder += 1
-				if (!Number.isInteger(index) || index < 0 || index >= results.length) continue
-				const httpStatus = part.match(/HTTP\/1\.[01]\s+(\d{3})\s*([^\r\n]*)/i)
-				const code = httpStatus ? Number(httpStatus[1]) : 0
-				let reason = httpStatus?.[2]?.trim() || ''
-				const jsonStart = part.indexOf('{')
-				if (jsonStart >= 0) {
-					let depth = 0; let quoted = false; let escaped = false; let jsonEnd = -1
-					for (let cursor = jsonStart; cursor < part.length; cursor += 1) {
-						const char = part[cursor]
-						if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false; continue }
-						if (char === '"') quoted = true
-						else if (char === '{') depth += 1
-						else if (char === '}' && --depth === 0) { jsonEnd = cursor + 1; break }
+		return withSapWriteSlot(async () => {
+			if (!Array.isArray(demands) || !demands.length) return []
+			const csrf = await getCsrfToken(getCsrfEndpoint(DEMAND_SET_URL))
+			const batchUrl = new URL('$batch', DEMAND_SET_URL).toString()
+			const batchBoundary = `batch_demands_${Date.now()}_${Math.random().toString(16).slice(2)}`
+			const body = demands.map((item, index) => {
+				const changeBoundary = `changeset_demand_${index + 1}_${Math.random().toString(16).slice(2)}`
+				return [
+					`--${batchBoundary}`,
+					`Content-Type: multipart/mixed; boundary=${changeBoundary}`,
+					'',
+					`--${changeBoundary}`,
+					'Content-Type: application/http',
+					'Content-Transfer-Encoding: binary',
+					`Content-ID: ${index + 1}`,
+					'',
+					'POST DemandSet HTTP/1.1',
+					'Content-Type: application/json',
+					'Accept: application/json',
+					'',
+					JSON.stringify(item),
+					`--${changeBoundary}--`,
+					'',
+				].join('\r\n')
+			}).join('') + `--${batchBoundary}--\r\n`
+			// A dispatched mutation must settle without a client abort.
+			try {
+				const response = await fetch(batchUrl, {
+					method: 'POST',
+					headers: buildHeaders({ 'Content-Type': `multipart/mixed; boundary=${batchBoundary}`, Accept: 'multipart/mixed', 'x-csrf-token': csrf.token, Cookie: csrf.cookie }),
+					body,
+					redirect: 'error',
+				})
+				const responseBody = await response.text()
+				if (!response.ok) throw makeSapError({ method: 'POST', url: batchUrl, status: response.status, details: responseBody.slice(0, 2000), message: `SAP demand batch request failed (${response.status}).` })
+				const results = demands.map(() => ({ status: 'unknown', reason: 'SAP response did not include this demand row; verify in SAP before retrying.', rawStatus: 0 }))
+				const parts = responseBody.split(/(?=Content-Type:\s*application\/http\b)/i).filter(part => /^Content-Type:\s*application\/http\b/i.test(part.trimStart()))
+				let responseOrder = 0
+				for (const part of parts) {
+					const contentId = part.match(/Content-ID:\s*["']?(\d+)["']?/i)?.[1]
+					const index = contentId ? Number(contentId) - 1 : responseOrder
+					responseOrder += 1
+					if (!Number.isInteger(index) || index < 0 || index >= results.length) continue
+					const httpStatus = part.match(/HTTP\/1\.[01]\s+(\d{3})\s*([^\r\n]*)/i)
+					const code = httpStatus ? Number(httpStatus[1]) : 0
+					let reason = httpStatus?.[2]?.trim() || ''
+					const jsonStart = part.indexOf('{')
+					if (jsonStart >= 0) {
+						let depth = 0; let quoted = false; let escaped = false; let jsonEnd = -1
+						for (let cursor = jsonStart; cursor < part.length; cursor += 1) {
+							const char = part[cursor]
+							if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false; continue }
+							if (char === '"') quoted = true
+							else if (char === '{') depth += 1
+							else if (char === '}' && --depth === 0) { jsonEnd = cursor + 1; break }
+						}
+						if (jsonEnd > jsonStart) {
+							try {
+								const parsed = JSON.parse(part.slice(jsonStart, jsonEnd))
+								const message = parsed?.error?.message
+								reason = typeof message === 'string' ? message : message?.value || parsed?.message || reason
+							} catch { /* Retain the HTTP status text if SAP did not return a JSON error body. */ }
+						}
 					}
-					if (jsonEnd > jsonStart) {
-						try {
-							const parsed = JSON.parse(part.slice(jsonStart, jsonEnd))
-							const message = parsed?.error?.message
-							reason = typeof message === 'string' ? message : message?.value || parsed?.message || reason
-						} catch { /* Retain the HTTP status text if SAP did not return a JSON error body. */ }
+					if (!reason && code >= 400) reason = part.match(/<message[^>]*>([\s\S]*?)<\/message>/i)?.[1]?.replace(/<[^>]+>/g, '').trim() || ''
+					results[index] = {
+						status: code >= 200 && code < 300 ? 'success' : code ? 'failed' : 'unknown',
+						reason: code >= 200 && code < 300 ? '' : reason || (code ? `SAP rejected the demand (${code}).` : 'SAP response did not include this demand row; verify in SAP before retrying.'),
+						rawStatus: code,
 					}
 				}
-				if (!reason && code >= 400) reason = part.match(/<message[^>]*>([\s\S]*?)<\/message>/i)?.[1]?.replace(/<[^>]+>/g, '').trim() || ''
-				results[index] = {
-					status: code >= 200 && code < 300 ? 'success' : code ? 'failed' : 'unknown',
-					reason: code >= 200 && code < 300 ? '' : reason || (code ? `SAP rejected the demand (${code}).` : 'SAP response did not include this demand row; verify in SAP before retrying.'),
-					rawStatus: code,
+				return results
+			} catch (error) {
+				if (error?.name === 'AbortError') {
+					const timeoutError = new Error('SAP demand batch timed out. The final outcome may be unknown; verify in SAP before retrying.')
+					timeoutError.code = 'sap-timeout'
+					throw timeoutError
 				}
+				throw error
 			}
-			return results
-		} catch (error) {
-			if (error?.name === 'AbortError') {
-				const timeoutError = new Error('SAP demand batch timed out. The final outcome may be unknown; verify in SAP before retrying.')
-				timeoutError.code = 'sap-timeout'
-				throw timeoutError
-			}
-			throw error
-		} finally { timeout.clear() }
+		}, Buffer.byteLength(JSON.stringify(demands) ?? ""))
 	},
 
 	async updateDemand({ original, payload }) {

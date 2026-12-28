@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { apiUrl, request } from '../config/api'
+import { apiUrl, invalidateReads, request } from '../config/api'
 import type { DialogState } from '../components/dialogs/Dialog'
 import type { WorkspaceDirtyRequest, WorkspaceSaveRequest } from './ProjectWorkspace'
 
@@ -165,6 +165,7 @@ export function ProjectAttachments({ projectId, workPackageId, canEdit, onMessag
       const query = new URLSearchParams({ [scopeKey]: scopeId, fileName: file.name })
       await new Promise<void>((resolve, reject) => {
         const xhr = new XMLHttpRequest()
+        xhr.addEventListener('loadend', invalidateReads)
         xhr.open('POST', apiUrl(`${endpoint}?${query}`))
         xhr.responseType = 'json'
         xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream')

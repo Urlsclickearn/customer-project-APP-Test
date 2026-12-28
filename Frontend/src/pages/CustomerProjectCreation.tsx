@@ -538,7 +538,7 @@ export function CustomerProjectCreation({ kind, onMessage, onCancel, onCreated }
   }
 
   const refreshMasterData = () => {
-    void projectService.getMasterData(true).then(setMasterData).catch(() => {
+    void projectService.getMasterData().then(setMasterData).catch(() => {
       onMessage({ type: 'error', title: 'Refresh failed', message: 'Unable to refresh master data from SAP.' })
     })
   }
