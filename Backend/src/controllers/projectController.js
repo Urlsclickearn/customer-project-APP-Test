@@ -46,6 +46,7 @@ import {
 	updateProjectResponsibility,
 	removeProjectResponsibility,
 	retryResponsibilities,
+	isPartialRead,
 } from '../services/projectService.js'
 import {
 	validateCustomerLookup,
@@ -277,13 +278,27 @@ export async function readBudgetGroup(request, response, send) {
 				readWorkItemCatalog(),
 				sapProjectIntegration.getBudgetRows(packages),
 			])
-			const result = []
-			for (const p of packages) {
-				const details = { projectId, workPackageId: p.id, workPackageName: p.name, workPackageType: p.type }
-				result.push(await getWorkPackageDemandDetails(details, catalog, grouped).catch(() => null))
+			const result = new Array(packages.length)
+			let next = 0
+			async function worker() {
+				while (next < packages.length) {
+					const index = next++
+					const p = packages[index]
+					const details = { projectId, workPackageId: p.id, workPackageName: p.name, workPackageType: p.type }
+					result[index] = await getWorkPackageDemandDetails(details, catalog, grouped).catch(() => null)
+				}
 			}
+			await Promise.all(Array.from({ length: Math.min(3, packages.length) }, worker))
 			return result
 		})
+		// Partial status is held in a WeakSet and would be lost during JSON encoding.
+		const complete = rows.length === packages.length && rows.every(row =>
+			row && !isPartialRead(row) && row.expensesAvailable === true &&
+			Array.isArray(row.team) && row.team.every(item => item && typeof item.type === 'string') &&
+			Array.isArray(row.workItems) && Array.isArray(row.availableWorkItems) &&
+			(row.serviceDetails === null || typeof row.serviceDetails?.service === 'string'))
+		if (complete) response.setHeader('X-CPM-Budget-Complete', String(rows.length))
+		else response.setHeader('Cache-Control', 'no-store')
 		return send(response, 200, { rows })
 	} catch {
 		return send(response, 503, { message: 'Budget catalog unavailable.' })
