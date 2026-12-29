@@ -903,7 +903,7 @@ async function loadProjectById(projectId, expectedName) {
 		(!expectedName || String(item.ProjectName || '').trim() === expectedName.trim())) || null
 }
 
-async function loadProjectDetailsById(projectId) {
+async function loadProjectDetailsById(projectId, onFallback) {
 	const safeProjectId = toSafeODataString(projectId)
 	// The keyed ProjectSet read returns the full project node (including ProjectDesc)
 	// on SAP tenants where the collection read omits long text fields.
@@ -913,6 +913,7 @@ async function loadProjectDetailsById(projectId) {
 	} catch {
 		// Older tenants may only support the filtered entity-set read below.
 	}
+	onFallback?.()
 	const query = new URLSearchParams({
 		$filter: `ProjectID eq '${safeProjectId}'`,
 		$top: '1',
@@ -988,12 +989,32 @@ function budgetUrl(endpoint, key, ids, limit, suffix) {
 	return endpoint + '?' + query.toString()
 }
 
-async function fetchBudgetRows(url, key, ids, limit) {
+async function fetchBudgetRows(url, key, ids, limit, demandUrl) {
 	const data = await fetchJson(url)
 	if (data?.d?.__next || data?.__next || data?.['@odata.nextLink'] || data?.['odata.nextLink']) return undefined
 	if (![data?.value, data?.d?.results, data?.d].some(Array.isArray)) return undefined
 	const rows = normalizeODataCollection(data)
-	if (rows.length >= limit) return undefined
+	if (rows.length >= limit) {
+		if (!demandUrl || ids.length < 2) return undefined
+		// Discard truncated data. Re-read the largest contributor with the original
+		// single-WP query and cap. Split once only; another overflow uses fallback.
+		const counts = new Map(ids.map(id => [id, 0]))
+		for (const row of rows) {
+			if (!counts.has(row?.[key])) return undefined
+			counts.set(row[key], counts.get(row[key]) + 1)
+		}
+		const heavy = ids.reduce((a, b) => counts.get(b) > counts.get(a) ? b : a)
+		const rest = ids.filter(id => id !== heavy)
+		const single = workPackageId => sapProjectIntegration.getWorkPackageResourceDemands({ workPackageId })
+		const [first, others] = await Promise.allSettled([
+			single(heavy),
+			rest.length === 1 ? single(rest[0]).then(items => new Map([[rest[0], items]]))
+				: fetchBudgetRows(demandUrl(rest), key, rest, limit),
+		])
+		const split = (others.status === 'fulfilled' && others.value) || new Map()
+		if (first.status === 'fulfilled') split.set(heavy, first.value)
+		return split
+	}
 	const result = new Map(ids.map(id => [id, []]))
 	for (const row of rows) {
 		const bucket = result.get(row?.[key])
@@ -1028,7 +1049,8 @@ function readBudgetRows(endpoint, key, ids, limit, suffix = '') {
 			const keys = batch.ids
 			let result
 			try {
-				if (keys.length > 1) result = await fetchBudgetRows(urlFor(keys), key, keys, limit)
+				if (keys.length > 1) result = await fetchBudgetRows(urlFor(keys), key, keys, limit,
+					endpoint === WORK_PACKAGE_ROLE_TYPES_URL ? urlFor : undefined)
 			} catch {
 				// Unavailable or unsupported group reads use the original per-package path.
 			}
@@ -2138,7 +2160,13 @@ export const sapProjectIntegration = {
 
 	async getProjectWorkspace(projectId, cacheRead = false) {
 		const [project, packagesResult] = await Promise.all([
-			timeDependency('ProjectSet', () => loadProjectDetailsById(projectId)),
+			timeDependency('ProjectSet', () => {
+				if (!cacheRead) return loadProjectDetailsById(projectId)
+				let direct = true
+				return cachedProjectRead('header:' + projectId,
+					() => loadProjectDetailsById(projectId, () => { direct = false }),
+					row => direct && row.ProjectID === projectId)
+			}),
 			Promise.allSettled([this.getProjectWorkPackages(projectId, cacheRead)]).then(([result]) => result),
 		])
 		if (!project) return null

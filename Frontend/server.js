@@ -178,10 +178,14 @@ function isRateRead(req) {
   return req.method === 'POST' && (req.url === '/api/demands/cost-rate' || req.url === '/api/demands/revenue-rates')
 }
 
+function isBudgetRead(req) {
+  return req.method === 'POST' && req.url === '/api/work-packages/budget-read'
+}
+
 async function prepareRate(req) {
   const h = req.headers
   const n = Number(h['content-length'])
-  if (!isRateRead(req) ||
+  if (!(isRateRead(req) || isBudgetRead(req)) ||
       !Number.isInteger(n) || n < 1 || n > 8192 || rateReaders >= 128 ||
       !/^application\/json(?:;|$)/i.test(h['content-type'] || '') ||
       h['content-encoding'] || h['transfer-encoding'] || h.authorization ||
@@ -198,6 +202,20 @@ async function prepareRate(req) {
     })
     let payload
     try { payload = JSON.parse(body.toString()) } catch { return copy }
+    if (isBudgetRead(req)) {
+      // Only ordinary summary batches opt in. Billing exports still read fresh.
+      const project = projectKey(payload?.projectId)
+      const rows = payload?.packages
+      if (project && typeof payload.summaryCurrency === 'string' &&
+          Array.isArray(rows) && rows.length && rows.length <= 10 &&
+          rows.every(p => typeof p?.id === 'string' && p.id.trim() && typeof p.name === 'string' &&
+            p.name.trim() && typeof p.type === 'string')) {
+        copy.projectKey = project
+        copy.budgetRows = rows.length
+        copy.budgetKey = createHash('sha256').update(body).digest('hex')
+      }
+      return copy
+    }
     const revenue = req.url === '/api/demands/revenue-rates'
     const eligible = revenue
       ? payload?.projectId && payload.customer && (payload.salesOrganization || payload.onlyTable507 === true) &&
@@ -328,6 +346,8 @@ function replay(res, item, state) {
 }
 
 function capture(upstream, req) {
+  const completeBudget = upstream.headers['x-cpm-budget-complete']
+  delete upstream.headers['x-cpm-budget-complete']
   const confirmedMissing = upstream.headers['x-cpm-rate-miss']
   delete upstream.headers['x-cpm-rate-miss']
   if (req.isMutation && upstream.headers['x-work-items-changed'] === '1') {
@@ -350,6 +370,7 @@ function capture(upstream, req) {
     }
     return
   }
+  if (req.budgetKey && completeBudget !== String(req.budgetRows)) return job.finish(null)
   const h = upstream.headers
   const n = Number(h['content-length'])
   if (upstream.statusCode !== 200 || !Number.isSafeInteger(n) || n < 1 || n > 4 * 1024 * 1024 ||
@@ -423,7 +444,7 @@ async function proxyRead(req, res) {
   const project = req.projectKey || projectKey(url.searchParams.get('projectId'))
   const workspace = url.pathname === '/api/projects/workspace'
   const directory = url.pathname === '/api/projects/workforce'
-  if (req.rateKey && project) {
+  if ((req.rateKey || req.budgetKey) && project) {
     const minimum = Number(req.headers['x-min-fresh-ts'])
     if (Number.isSafeInteger(minimum) && minimum > minFresh(project) && minimum <= Date.now()) invalidate(project)
   }
@@ -442,13 +463,13 @@ async function proxyRead(req, res) {
     }
     return replay(res, item, state)
   }
-  const seconds = req.rateKey ? 300 : cacheSeconds(req)
+  const seconds = req.rateKey ? 300 : req.budgetKey ? 180 : cacheSeconds(req)
   if (!seconds) excluded++
   if (seconds) {
     // Public summary has no language-dependent fields. Only reuse gzip for
     // clients explicitly accepting it. Capture rejects non-encoding Vary.
     const key = req.url === summaryPath && /(?:^|,)\s*gzip\s*(?:,|$)/i.test(req.headers['accept-encoding'] || '')
-      ? warmKey : JSON.stringify([req.url, req.rateKey, req.headers['accept-encoding'], req.headers['accept-language']])
+      ? warmKey : JSON.stringify([req.url, req.rateKey || req.budgetKey, req.headers['accept-encoding'], req.headers['accept-language']])
     const store = req.rateKey ? rateEntries : entries
     if (preferFull && req.url === '/api/projects/recent?summary=true') {
       const full = store.get(JSON.stringify(['/api/projects/recent', null, req.headers['accept-encoding'], req.headers['accept-language']]))
@@ -480,7 +501,7 @@ async function proxyRead(req, res) {
     } else {
       let resolve
       const result = new Promise(done => { resolve = done })
-      const job = { key, seconds, project, overview, workspace, directory, stamp, detail: url.pathname === '/api/work-packages/details', result, finish(item) {
+      const job = { key, seconds, project, overview, workspace, directory, stamp, detail: !!req.budgetKey || url.pathname === '/api/work-packages/details', result, finish(item) {
         if (flights.get(key) === job) flights.delete(key)
         resolve(item)
       } }
@@ -540,7 +561,7 @@ async function handleRequest(req, res) {
         ['/api/work-packages/budget-read', '/api/demands/cost-rate', '/api/demands/revenue-rates'].includes(req.url.split('?')[0]))) {
       req.isMutation = true
     }
-    if (isRateRead(req)) {
+    if (isRateRead(req) || isBudgetRead(req)) {
       try { req = await prepareRate(req) }
       catch { if (!res.destroyed) res.writeHead(400).end(); return }
     }

@@ -452,12 +452,12 @@ export const projectService = {
 			}).finally(() => { pendingTerms = undefined })
 		return pendingTerms
 	},
-	readBudgetGroup: async (projectId: string, packages: Array<{ id: string; name: string; type?: string }>, signal: AbortSignal) => {
+	readBudgetGroup: async (projectId: string, packages: Array<{ id: string; name: string; type?: string }>, signal: AbortSignal, summaryCurrency?: string) => {
 		if (groupUnsupported) return undefined
 		try {
 			const data = await request<{ rows: Array<WorkPackageDemandDetailsResponse | null> }>('/api/work-packages/budget-read', {
 				method: 'POST', signal, priority: 'low',
-				body: JSON.stringify({ projectId, packages: packages.map(({ id, name, type }) => ({ id, name, type: type || '' })) }),
+				body: JSON.stringify({ projectId, summaryCurrency, packages: packages.map(({ id, name, type }) => ({ id, name, type: type || '' })), version: summaryCurrency === undefined ? undefined : packages.map((p: Partial<ProjectWorkspaceResponse['workPackages'][number]>) => [p.startDate, p.endDate, p.unitId, p.unitQuantity]) }),
 			})
 			return data.rows?.length === packages.length ? data.rows : undefined
 		} catch (error) {

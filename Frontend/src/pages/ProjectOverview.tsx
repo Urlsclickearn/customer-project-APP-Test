@@ -1,4 +1,3 @@
-import { intentHandlers } from "../config/api";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DataTable } from "../components/tables/DataTable";
 import { SettingsIcon } from "../components/SettingsIcon";
@@ -209,6 +208,35 @@ export function ProjectOverview({ onOpenWorkspace }: {
         (!filters.projectType || normalizeFilterText(item.projectType) === normalizeFilterText(filters.projectType)),
     );
   }, [projects, filter, filters]);
+
+  const onlyId = filtered.length === 1 ? filtered[0].id : "";
+  const hoverTimer = useRef<number | undefined>(undefined);
+  const stopHover = () => window.clearTimeout(hoverTimer.current);
+  useEffect(() => {
+    if (!onlyId) return;
+    let dispatched = false;
+    const start = () => {
+      if (dispatched) return;
+      dispatched = true;
+      void import("./ProjectWorkspace").then(module => {
+        if (current) module.prefetchProjectInfo(onlyId);
+      }).catch(() => {});
+    };
+    let current = true;
+    startIntent.current = start;
+    const search = window.setTimeout(start, 300);
+    return () => {
+      current = false;
+      startIntent.current = undefined;
+      window.clearTimeout(search);
+      stopHover();
+    };
+  }, [onlyId]);
+  const startIntent = useRef<(() => void) | undefined>(undefined);
+  const queueHover = () => {
+    stopHover();
+    if (onlyId) hoverTimer.current = window.setTimeout(() => startIntent.current?.(), 120);
+  };
   const optionsFor = (key: keyof ProjectListItem) =>
     Array.from(
       new Set(projects.map((item) => String(item[key] || "")).filter(Boolean)),
@@ -383,7 +411,8 @@ export function ProjectOverview({ onOpenWorkspace }: {
                       loadProject(item.id);
                     }
                   }}
-                  {...intentHandlers(signal => projectService.getWorkspaceContext(item.id, signal))}
+                  onMouseEnter={queueHover} onFocus={queueHover}
+                  onMouseLeave={stopHover} onBlur={stopHover}
                   aria-label={`Open project ${item.id} in Project Details`}
                 >
                   {shown.map((column) => (

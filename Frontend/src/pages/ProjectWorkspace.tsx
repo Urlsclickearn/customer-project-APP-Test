@@ -89,6 +89,7 @@ async function mapBudgetPackages<T extends BudgetPackage, R>(
   read: (item: T, details?: WorkPackageDemandDetailsResponse) => Promise<R>,
   signal: AbortSignal = new AbortController().signal,
   summary = false,
+  summaryCurrency?: string,
 ): Promise<R[]> {
   const size = packages.length > 10 ? 10 : 1
   const groups = Array.from({ length: Math.ceil(packages.length / size) }, (_, index) => packages.slice(index * size, (index + 1) * size))
@@ -99,7 +100,7 @@ async function mapBudgetPackages<T extends BudgetPackage, R>(
     if (pending) refresh?.delete(index)
     else if (group.length > 1) {
       // A tab switch may cancel Budget while the template still needs these rows.
-      pending = projectService.readBudgetGroup(projectId, group, refresh ? new AbortController().signal : signal)
+      pending = projectService.readBudgetGroup(projectId, group, refresh ? new AbortController().signal : signal, refresh ? undefined : summaryCurrency)
       refresh?.set(index, pending)
     }
     const rows = await pending
@@ -116,7 +117,7 @@ async function mapBudgetPackages<T extends BudgetPackage, R>(
 let budgetPrefetch: Promise<unknown> | undefined
 function loadBudgetEntries(projectId: string, packages: BudgetPackage[], currency: string, signal: AbortSignal) {
   return mapBudgetPackages(projectId, packages, async (item, details) =>
-    [item.id, await fetchWorkPackageBudgetSummary(projectId, item, currency, signal, details)] as const, signal, true)
+    [item.id, await fetchWorkPackageBudgetSummary(projectId, item, currency, signal, details)] as const, signal, true, currency)
 }
 
 async function fetchWorkPackageBudgetSummary(projectId: string, workPackage: { id: string; name: string; type?: string }, currency: string, signal?: AbortSignal, loaded?: WorkPackageDemandDetailsResponse): Promise<WorkPackageBudgetSummary> {
@@ -351,6 +352,45 @@ export type SelectedWorkPackage = {
 
 type CreatedWorkPackage = Pick<ProjectWorkspaceResponse['workPackages'][number], 'id' | 'name' | 'description' | 'type' | 'startDate' | 'endDate'> & { unitId: string; unitQuantity: string }
 
+type ProjectIntent = {
+  id: string
+  epoch: number
+  active: boolean
+  until: number
+  context: ReturnType<typeof projectService.getWorkspaceContext>
+  packages?: BudgetPackage[]
+  currency?: string
+  entries?: ReturnType<typeof loadBudgetEntries>
+}
+let intent: ProjectIntent | undefined
+function matchingIntent(id: string) {
+  return intent?.id === id && intent.epoch === readGeneration() &&
+    (intent.active || performance.now() < intent.until) ? intent : undefined
+}
+
+export function prefetchProjectInfo(id: string) {
+  if (!id || intent?.active || matchingIntent(id)) return
+  const { signal } = new AbortController()
+  const job: ProjectIntent = { id, epoch: readGeneration(), active: true, until: 0,
+    context: projectService.getWorkspaceContext(id, signal) }
+  intent = job
+  void job.context.then(async data => {
+    if (!matchingIntent(id) || data.project.id !== id || !data.masterData || !Array.isArray(data.workforce)) return
+    job.packages = data.workPackages
+    job.currency = data.project.currency || ''
+    if (job.packages.length) {
+      job.entries = loadBudgetEntries(id, job.packages, job.currency, signal)
+      const rows = await job.entries
+      if (rows.some(([, item]) => item.revenueUnavailable)) return
+    }
+    // Brief click handoff only. The proxy owns long-lived freshness.
+    job.until = performance.now() + 2000
+  }).catch(() => { job.entries = undefined }).finally(() => {
+    job.active = false
+    window.setTimeout(() => { if (intent === job) intent = undefined }, 2010)
+  })
+}
+
 export function ProjectWorkspace({ openingHeader, workspace: storedWorkspace, initialProjectId = '', initialTab = 'Project Information', approvalMode = false, onApprovalBack, onTabChange, onWorkspaceChange, onOpenWorkPackage, onMessage, onDirtyChange, onBillingDirtyChange }: { openingHeader?: { id: string; name: string } | null; workspace: ProjectWorkspaceResponse | null; initialProjectId?: string; initialTab?: string; approvalMode?: boolean; onApprovalBack?: () => void; onTabChange?: (tab: string) => void; onWorkspaceChange: Dispatch<SetStateAction<ProjectWorkspaceResponse | null>>; onOpenWorkPackage: (workPackage: SelectedWorkPackage) => void; onMessage: (state: DialogState) => void; onDirtyChange: (dirty: boolean) => void; onBillingDirtyChange: (dirty: boolean) => void }) {
   // Retain the last response for validation, never expose unverified editable data.
   const [readyFor, setReadyFor] = useState('')
@@ -420,10 +460,24 @@ export function ProjectWorkspace({ openingHeader, workspace: storedWorkspace, in
     return () => { cancelled = true }
   }, [internalProject, workspace?.project.id])
   const budgetTimer = useRef<number | undefined>(undefined)
-  const budgetRead = useRef<{ epoch: number; until: number; active: boolean } | null>(null)
+  const openingRead = useRef<ProjectIntent | undefined>(undefined)
+  const budgetRead = useRef<{ epoch: number; until: number; active: boolean; promise?: Promise<void> } | null>(null)
+  const [summaryVersion, setSummaryVersion] = useState(0)
+  const [resolvedBudget, setResolvedBudget] = useState<typeof budgetRead.current>(null)
+  useEffect(() => {
+    const reset = () => {
+      budgetRead.current = null
+      verifiedSummaries.current.clear()
+      setResolvedBudget(null)
+      setSummaryVersion(version => version + 1)
+    }
+    window.addEventListener('cpm-budget-invalidated', reset)
+    return () => window.removeEventListener('cpm-budget-invalidated', reset)
+  }, [])
   const budgetAllowed = contextReady && !!projectDraft && visibleTabs.some(item => item.label === 'Budget')
   const cancelBudgetTimer = () => window.clearTimeout(budgetTimer.current)
   useEffect(() => {
+    setResolvedBudget(null)
     verifiedSummaries.current.clear()
     return () => {
       cancelBudgetTimer()
@@ -435,14 +489,25 @@ export function ProjectWorkspace({ openingHeader, workspace: storedWorkspace, in
     if (!budgetAllowed || !workspace || !workspace.workPackages.length) return
     const epoch = readGeneration()
     const previous = budgetRead.current
-    if (previous?.epoch === epoch && (previous.active || previous.until > performance.now())) return
+    if (previous?.epoch === epoch && (previous.active || previous.until > performance.now())) return previous.promise
     if (background && budgetPrefetch) return
-    const job = { epoch, until: 0, active: true }
+    const job: NonNullable<typeof budgetRead.current> = { epoch, until: 0, active: true }
     budgetRead.current = job
-    const pending = loadBudgetEntries(workspace.project.id, workspace.workPackages, workspace.project.currency || '', new AbortController().signal)
+    const preview = openingRead.current
+    openingRead.current = undefined
+    const shared = preview?.epoch === epoch && preview.id === workspace.project.id &&
+      preview.packages === workspace.workPackages && preview.currency === (workspace.project.currency || '')
+      ? preview.entries : undefined
+    const pending = (shared ?? loadBudgetEntries(workspace.project.id, workspace.workPackages, workspace.project.currency || '', new AbortController().signal))
       .then(entries => {
-        if (budgetRead.current !== job || epoch !== readGeneration()) return
+        if (budgetRead.current !== job) return
+        if (epoch !== readGeneration()) {
+          setSummaryVersion(version => version + 1)
+          return
+        }
+        if (entries.some(([, row]) => row.revenueUnavailable)) return
         job.until = performance.now() + 10000
+        setResolvedBudget(job)
         setWorkPackageSummaries(Object.fromEntries([...entries, ...verifiedSummaries.current]))
       })
       .catch(error => { if (budgetRead.current === job) console.error('Budget summary load failed', error) })
@@ -450,16 +515,18 @@ export function ProjectWorkspace({ openingHeader, workspace: storedWorkspace, in
         job.active = false
         if (budgetPrefetch === pending) budgetPrefetch = undefined
       })
+    job.promise = pending
     if (background) budgetPrefetch = pending
+    return pending
   }
   const scheduleBudget = () => {
     cancelBudgetTimer()
     if (budgetAllowed && tab !== 'Budget') budgetTimer.current = window.setTimeout(() => requestBudget(true), 120)
   }
   useEffect(() => {
-    // Billing also consumes the package totals.
-    if (tab === 'Budget' || tab === 'Billing') requestBudget(false)
-  }, [tab, budgetAllowed, workspace?.project.id, workspace?.workPackages, workspace?.project.currency])
+    if (!budgetAllowed) return
+    requestBudget(false)
+  }, [tab, budgetAllowed, workspace?.project.id, workspace?.workPackages, workspace?.project.currency, summaryVersion])
   useEffect(() => { onTabChange?.(tab) }, [tab, onTabChange])
   useEffect(() => { onDirtyChange(editingProject); return () => onDirtyChange(false) }, [editingProject, onDirtyChange])
   useEffect(() => { onBillingDirtyChange(billingDirty); return () => onBillingDirtyChange(false) }, [billingDirty, onBillingDirtyChange])
@@ -513,7 +580,12 @@ export function ProjectWorkspace({ openingHeader, workspace: storedWorkspace, in
     setReadyFor('')
     // Never install the preview in the editable workspace. The server joins
     // full packages, roles and both directories under the same read generation.
-    projectService.getWorkspaceContext(targetProjectId, controller.signal)
+    const preview = matchingIntent(targetProjectId)
+    openingRead.current = preview
+    const read = () => projectService.getWorkspaceContext(targetProjectId, controller.signal)
+    const context = preview ? preview.context.then(data =>
+      !cancelled && preview.epoch !== readGeneration() ? read() : data) : read()
+    context
       .then(({ masterData, workforce, ...nextWorkspace }) => {
         if (cancelled) return
         if (!masterData || !Array.isArray(workforce) || !Array.isArray(nextWorkspace.workPackages) ||
@@ -766,6 +838,21 @@ export function ProjectWorkspace({ openingHeader, workspace: storedWorkspace, in
     if (!workspace || !approval?.canAct) return
     onMessage({ type: 'warning', title: `${action === 'approve' ? 'Approve' : 'Reject'} project?`, message: `Confirm that you want to ${action} this project at Level ${approval.userLevel}.`, confirmLabel: action === 'approve' ? 'Approve' : 'Reject', onConfirm: () => { setApprovalWorking(true); projectService.actOnApproval(workspace.project.id, action).then(next => { setApproval(next); onMessage({ type: action === 'approve' ? 'success' : 'info', title: action === 'approve' ? 'Project approved' : 'Project rejected', message: `Your Level ${next.userLevel} decision was recorded.` }) }).catch(error => onMessage({ type: 'error', title: 'Approval action failed', message: error instanceof ApiError ? error.message : 'Unable to update approval.' })).finally(() => setApprovalWorking(false)) } })
   }
+  const [revealed, setRevealed] = useState('')
+  const opening = !!initialProjectId && !approvalMode && tab === 'Project Information' && revealed !== initialProjectId
+  const ready = contextReady && !!projectDraft && (!workspace?.workPackages.length || !!resolvedBudget)
+  useEffect(() => {
+    if (!opening) return
+    if (ready) { setRevealed(initialProjectId); return }
+    const timer = window.setTimeout(() => {
+      setRevealed(initialProjectId)
+      setWorkspaceLoading(false)
+    }, 15000)
+    return () => window.clearTimeout(timer)
+  }, [opening, ready, initialProjectId])
+  if (opening && !ready && (workspaceLoading || workspace)) {
+    return <div className="workspace-content"><div className="card empty workspace-loading-card" role="status" aria-live="polite"><span className="sap-loading-dots" aria-hidden="true"><i /><i /><i /></span><span>Loading project data from SAP...</span></div></div>
+  }
   const hasWorkPackageTotals = Object.keys(workPackageSummaries).length > 0
   const workPackageTotals = Object.values(workPackageSummaries).reduce((totals, item) => ({ effort: totals.effort + item.effort, cost: totals.cost + item.cost, revenue: totals.revenue + item.revenue }), { effort: 0, cost: 0, revenue: 0 })
     return <div className={billingDetailOpen ? "workspace-billing-item-detail-mode" : ""}><div className="breadcrumb">Project Management / {approvalMode ? 'Approvals / Project Details' : 'Project Workspace'}</div>{workspaceLoading && !workspace && openingHeader && (
@@ -774,7 +861,7 @@ export function ProjectWorkspace({ openingHeader, workspace: storedWorkspace, in
           <h1 className="sap-project-title">{openingHeader.name || 'Project Details'} ({openingHeader.id})</h1>
         </div>
       </div></div>
-    )}{workspace && projectDraft && <ProjectDetails data={{ ...workspace, project: projectDraft }} plannedSummary={hasWorkPackageTotals ? workPackageTotals : undefined} soldRevenueOverride={soldRevenue} hideRevenue={internalProject} editing={false} onChange={() => undefined} />}<div className="tabs workspace-tabs" role="tablist" aria-label="Project workspace sections">{visibleTabs.map(({ label, icon }) => {
+    )}{workspace && projectDraft && <ProjectDetails data={{ ...workspace, project: projectDraft }} summaryPending={!contextReady || (!!workspace.workPackages.length && !resolvedBudget)} plannedSummary={hasWorkPackageTotals ? workPackageTotals : undefined} soldRevenueOverride={soldRevenue} hideRevenue={internalProject} editing={false} onChange={() => undefined} />}<div className="tabs workspace-tabs" role="tablist" aria-label="Project workspace sections">{visibleTabs.map(({ label, icon }) => {
       const disabled = label === 'Billing' && billingDisabled
       return <button key={label} type="button" className={`tab workspace-tab ${tab === label && !disabled ? 'active' : ''} ${disabled ? 'disabled' : ''}`} {...(label === 'Budget' && !disabled ? { onMouseEnter: scheduleBudget, onMouseLeave: cancelBudgetTimer, onFocus: scheduleBudget, onBlur: cancelBudgetTimer } : {})} onClick={() => { cancelBudgetTimer(); if (!disabled) { if (label === 'Budget') requestBudget(false); setTab(label) } }} role="tab" aria-selected={tab === label && !disabled} aria-disabled={disabled} disabled={disabled}><WorkspaceTabIcon name={icon} />{label}</button>
     })}</div><div className="workspace-content">{!workspace || !projectDraft ? workspaceLoading ? <div className="card empty workspace-loading-card" role="status" aria-live="polite"><span className="sap-loading-dots" aria-hidden="true"><i /><i /><i /></span><span>Loading project data from SAP...</span></div> : <div className="card empty">Select a project from <strong>Project Overview</strong> to view its SAP data.</div> : <>{workspace && projectDraft && <div style={{ display: tab === 'Project Information' ? 'contents' : 'none' }}><FullProjectDetails refreshOptions={() => refreshMasterData(false)} refreshPaymentTerms={() => {
@@ -909,7 +996,7 @@ function FullProjectDetails({ project, refreshOptions, refreshPaymentTerms, save
   </>
 }
 
-function ProjectDetails({ data, plannedSummary, soldRevenueOverride, hideRevenue }: { hideRevenue: boolean; data: ProjectWorkspaceResponse; plannedSummary?: { effort: number; cost: number; revenue: number }; soldRevenueOverride?: number; editing: boolean; onChange: (key: keyof ProjectWorkspaceResponse['project'], value: string) => void }) {
+function ProjectDetails({ data, plannedSummary, soldRevenueOverride, hideRevenue, summaryPending }: { summaryPending: boolean; hideRevenue: boolean; data: ProjectWorkspaceResponse; plannedSummary?: { effort: number; cost: number; revenue: number }; soldRevenueOverride?: number; editing: boolean; onChange: (key: keyof ProjectWorkspaceResponse['project'], value: string) => void }) {
   const project = data.project
   const sapEffort = Number(project.plannedEffort)
   const sapCost = Number(project.plannedCost)
@@ -935,10 +1022,10 @@ function ProjectDetails({ data, plannedSummary, soldRevenueOverride, hideRevenue
     <div className="sap-project-header-panel">
       <div className="sap-project-headline-row">
         <h1 className="sap-project-title">{project.name || 'Project Details'} ({project.id || '-'})</h1>
-        {!hideRevenue && <div className={`sap-planned-margin ${margin < 0 ? 'negative' : ''}`}><strong title={formatMargin(margin, 2)}>{formatMargin(margin, 2)}</strong><span>Margin (Planned)</span></div>}
+        {!hideRevenue && <div className={`sap-planned-margin ${margin < 0 ? 'negative' : ''}`}><strong title={summaryPending ? undefined : formatMargin(margin, 2)}>{summaryPending ? '—' : formatMargin(margin, 2)}</strong><span>Margin (Planned)</span></div>}
       </div>
       <div className="sap-summary-groups">
-        {summaryGroups.map((group, groupIndex) => <div className="sap-summary-group" key={groupIndex}>{group.map(([label, value]) => { const fullValue = label === 'Cost (Planned)' ? billingMoney(plannedCost, currency) : label === 'Revenue (Planned)' ? billingMoney(plannedRevenue, currency) : label === 'Revenue (Sold)' ? billingMoney(revenueSold, currency) : label === 'Margin (Sold)' ? formatMargin(marginSold, 2) : undefined; return <div className="sap-summary-line" key={label}><span>{label}:</span> <strong title={fullValue} className={label === 'Customer' || label === 'Project Manager' ? 'sap-summary-link' : ''}>{value}</strong></div> })}</div>)}
+        {summaryGroups.map((group, groupIndex) => <div className="sap-summary-group" key={groupIndex}>{group.map(([label, value]) => { const pending = summaryPending && label.endsWith('(Planned)'); const fullValue = label === 'Cost (Planned)' ? billingMoney(plannedCost, currency) : label === 'Revenue (Planned)' ? billingMoney(plannedRevenue, currency) : label === 'Revenue (Sold)' ? billingMoney(revenueSold, currency) : label === 'Margin (Sold)' ? formatMargin(marginSold, 2) : undefined; return <div className="sap-summary-line" key={label}><span>{label}:</span> <strong title={pending ? undefined : fullValue} className={label === 'Customer' || label === 'Project Manager' ? 'sap-summary-link' : ''}>{pending ? '—' : value}</strong></div> })}</div>)}
       </div>
     </div>
 

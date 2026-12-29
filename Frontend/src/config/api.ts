@@ -67,9 +67,13 @@ function clearReads() {
   cancelIntent()
 }
 const channel = typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('cpm-read-reset') : null
-if (channel) channel.onmessage = clearReads
-export function invalidateReads() {
+function clearAfterWrite() {
   clearReads()
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event('cpm-budget-invalidated'))
+}
+if (channel) channel.onmessage = clearAfterWrite
+export function invalidateReads() {
+  clearAfterWrite()
   channel?.postMessage(1)
 }
 // Revalidate on navigation even when another browser owns the write.
@@ -257,6 +261,10 @@ export async function request<T>(
     }
     if (path.includes('/work-packages/details?') && path.includes('refresh=true') && response.headers.get('Cache-Control') === 'no-store') {
       throw new Error('SAP returned incomplete work package data. Verify the saved values before continuing.')
+    }
+    if (path === '/api/work-packages/budget-read' && response.headers.get('Cache-Control') === 'no-store') {
+      // Let the existing detail fallback recover incomplete groups.
+      throw new Error('Incomplete budget batch')
     }
     const value = await readResponse(response)
     if (preview && response.status === 200 && epoch === generation && !/no-store/i.test(response.headers.get('Cache-Control') || '')) {
